@@ -1,0 +1,76 @@
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const http=require('node:http');
+const path=require('node:path');
+const {PDFDocument}=require('pdf-lib');
+const {chromium}=require('playwright');
+
+const root=path.resolve(__dirname,'../dist');
+const server=http.createServer((req,res)=>{
+  const pathname=new URL(req.url,'http://localhost').pathname;
+  const file=path.resolve(root,'.'+(pathname==='/'?'/index.html':pathname));
+  if(!file.startsWith(root+path.sep)||!fs.existsSync(file)||!fs.statSync(file).isFile()){
+    res.writeHead(404);res.end();return;
+  }
+  res.setHeader('Content-Type',file.endsWith('.mjs')?'text/javascript':file.endsWith('.html')?'text/html':'application/octet-stream');
+  fs.createReadStream(file).pipe(res);
+});
+
+(async()=>{
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  let browser;
+  try{
+    browser=await chromium.launch({channel:'chrome',headless:true});
+    const page=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true});
+    const errors=[],attempts=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    let failed=true;
+    const pdf=(await PDFDocument.create());
+    for(let i=0;i<4;i++)pdf.addPage([320,180]).drawRectangle({x:5+i,y:10,width:20,height:20});
+    const original=Buffer.from(await pdf.save());
+    const recovered=await PDFDocument.create();
+    recovered.addPage([320,180]).drawText('Recovered');
+    const converted=Buffer.from(await recovered.save());
+    await page.route('**/convert/docx',async route=>{
+      attempts.push(failed?'failed':'succeeded');
+      await route.fulfill(failed?{status:422,contentType:'text/plain',body:'Temporary conversion error'}:
+        {status:200,contentType:'application/pdf',body:converted});
+    });
+    await page.goto('http://127.0.0.1:'+server.address().port);
+    await page.locator('#files').setInputFiles([
+      {name:'original.pdf',mimeType:'application/pdf',buffer:original},
+      {name:'retry.docx',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        buffer:fs.readFileSync(path.resolve(__dirname,'../src/qa/mixed-chinese.docx'))}
+    ]);
+    const generate=()=>page.evaluate(()=>$('#build').onclick());
+    const state=()=>page.evaluate(()=>({order:[...draftOrder],undo:undoHistory.length,pending:preparedForAdjustment?.some(f=>f.retryInput),href:$('#downloads a.primary')?.href}));
+    await page.waitForFunction(()=>!busy&&inputs.length===2);
+    await generate();
+    assert.deepEqual((await state()).order,[1,2,3,4]);
+    assert.equal((await state()).pending,true);
+    await page.evaluate(()=>deleteDirectSource(1));
+    const before=await state();
+    assert.deepEqual(before.order,[2,3,4]);
+    assert.equal(before.undo,1);
+    const count=attempts.length;
+    failed=false;
+    await generate();
+    const after=await state();
+    assert.deepEqual(attempts.slice(count),['succeeded']);
+    assert.deepEqual(after.order,[2,3,4,5]);
+    assert.equal(after.pending,false);
+    assert.equal(after.undo,1);
+    await generate();
+    assert.deepEqual(await state(),after,'unchanged settings must reuse both editor state and PDF');
+    assert.equal(attempts.length,count+1);
+    const [file]=await Promise.all([page.waitForEvent('download'),page.locator('#downloads a.primary').click()]);
+    assert.equal((await PDFDocument.load(fs.readFileSync(await file.path()))).getPageCount(),2);
+    await page.evaluate(()=>$('#direct-undo').onclick());
+    assert.deepEqual((await state()).order,[1,2,3,4,5]);
+    assert.deepEqual(errors,[]);
+    console.log('PASS: partial retry restores only the failed file, preserves deletion and undo, and no-op Generate reuses the current PDF');
+  }finally{
+    await browser?.close();
+    await new Promise(resolve=>server.close(resolve));
+  }
+})().catch(error=>{console.error(error);process.exitCode=1;});

@@ -31,7 +31,8 @@ function swissChoices(selectId,options,className=''){
 }
 swissChoices('layout',[[2,'2 页'],[4,'4 页'],[6,'6 页'],[8,'8 页']]);
 swissChoices('orientation',[['portrait','纵向'],['landscape','横向']],'swiss-orientation');
-document.getElementById('orientation').closest('.field').after(document.querySelector('.segment-settings'));
+swissChoices('page-number-mode',[['off','不显示'],['inside','页内'],['outside','页外']],'swiss-page-number');
+document.getElementById('page-number-mode').closest('.field').after(document.querySelector('.segment-settings'));
 
 const previewHead=document.querySelector('.preview-head');
 const adjustmentToolbar=document.getElementById('adjustment');
@@ -70,6 +71,7 @@ if(location.protocol==='file:'){
   document.getElementById('files').disabled=true;
   document.getElementById('layout').disabled=true;
   document.getElementById('orientation').disabled=true;
+  document.getElementById('page-number-mode').disabled=true;
   document.getElementById('segments-toggle').disabled=true;
   document.getElementById('build').disabled=true;
   const dropzone=document.getElementById('dropzone');

@@ -115,7 +115,10 @@ function addSourceToPaper(paper,row,src){
   const border=document.createElement('div');border.className='page-slot';place(border,{x:g.x,y:g.y,width:g.cw,height:g.ch});surface.append(border);
   const clip=document.createElement('div');clip.className='source-clip';clip.tabIndex=0;clip.setAttribute('role','button');clip.setAttribute('aria-label','选择内容 '+row.sequence+'：'+row.file+'，原第 '+row.sourcePage+' 页');
   clip.dataset.sourceId=row.sequence;clip.dataset.control='move';place(clip,g.content);
-  const img=document.createElement('img');img.className='source-image';if(src)img.src=src;else img.hidden=true;img.alt='';img.draggable=false;clip.append(img);surface.append(clip);
+  const img=document.createElement('img');img.className='source-image';if(src)img.src=src;else img.hidden=true;img.alt='';img.draggable=false;
+  const insideNumber=document.createElement('span');insideNumber.className='source-page-number';insideNumber.textContent=String(row.sourcePage);insideNumber.hidden=true;
+  clip.append(img,insideNumber);surface.append(clip);
+  const outsideNumber=document.createElement('span');outsideNumber.className='source-page-number';outsideNumber.textContent=String(row.sourcePage);outsideNumber.hidden=true;surface.append(outsideNumber);
   const selection=document.createElement('div');selection.className='selection-box';selection.hidden=true;
   const badge=document.createElement('span');badge.className='scale-badge';selection.append(badge);
   for(const [corner,sx,sy]of [['nw',-1,-1],['ne',1,-1],['sw',-1,1],['se',1,1]]){
@@ -125,31 +128,40 @@ function addSourceToPaper(paper,row,src){
   }
   const rotate=document.createElement('button');rotate.type='button';rotate.className='rotate-handle';rotate.textContent='↻';rotate.setAttribute('aria-label','旋转内容 '+row.sequence);
   rotate.title='拖动旋转；接近直角会自动吸附。';rotate.onpointerdown=e=>startDirectRotate(e,row,rotate);selection.append(rotate);
-  const remove=document.createElement('button');remove.type='button';remove.className='delete-source';remove.setAttribute('aria-label','从打印稿删除 '+row.file+' 原第 '+row.sourcePage+' 页');remove.title='删除此页（选中后也可按 Delete 或 Enter）';
+  const remove=document.createElement('button');remove.type='button';remove.className='delete-source';remove.setAttribute('aria-label','从打印稿删除 '+row.file+' 原第 '+row.sourcePage+' 页');remove.title='删除此页（选中后也可按 Delete、退格键或 Enter）';
   remove.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v6m4-6v6"/></svg>';
   remove.onpointerdown=e=>e.stopPropagation();remove.onclick=e=>{e.stopPropagation();deleteDirectSource(row.sequence)};selection.append(remove);
-  surface.append(selection);editorNodes.set(row.sequence,{paper,border,clip,img,selection,badge,row});
+  surface.append(selection);editorNodes.set(row.sequence,{paper,border,clip,img,selection,badge,row,insideNumber,outsideNumber});
   border.onpointerdown=e=>startDirectMove(e,row,border);
   border.oncontextmenu=e=>openLayerMenu(e,row.sequence);
   clip.title='拖动页面主体至目标页中央，松手交换；边缘重叠只移动；右键调整层次';
   clip.onclick=()=>{selectDirectSource(row.sequence);clip.focus({preventScroll:true});};
   clip.onpointerdown=e=>startDirectMove(e,row,clip);
   clip.oncontextmenu=e=>openLayerMenu(e,row.sequence);
-  clip.onkeydown=e=>{if(e.key==='ContextMenu'||e.shiftKey&&e.key==='F10'){e.preventDefault();openLayerMenu(e,row.sequence)}else if(e.key==='Enter'||e.key==='Delete'){e.preventDefault();if(selectedSource===row.sequence)deleteDirectSource(row.sequence);else selectDirectSource(row.sequence)}else if(e.key===' '){e.preventDefault();selectDirectSource(row.sequence)}else if(e.altKey)keyboardSwap(e,row);else keyboardMove(e,row)};
+  clip.onkeydown=e=>{if(e.key==='ContextMenu'||e.shiftKey&&e.key==='F10'){e.preventDefault();openLayerMenu(e,row.sequence)}else if(e.key==='Enter'||e.key==='Delete'||e.key==='Backspace'){e.preventDefault();if(selectedSource===row.sequence)deleteDirectSource(row.sequence);else selectDirectSource(row.sequence)}else if(e.key===' '){e.preventDefault();selectDirectSource(row.sequence)}else if(e.altKey)keyboardSwap(e,row);else keyboardMove(e,row)};
   paintDirectSource(row.sequence);
 }
 function paintDirectSource(sequence){
   const node=editorNodes.get(sequence);if(!node)return;
-  const {row,img,selection,badge}=node,pct=scaleValue(draftScales,sequence),g=rowGeometry(row),b=g.content,angle=draftAngles[sequence]||0;
+  const {row,img,selection,badge,insideNumber,outsideNumber}=node,pct=scaleValue(draftScales,sequence),g=rowGeometry(row),b=g.content,angle=draftAngles[sequence]||0;
   positionOnPaper(node.clip,b,g.H,g.W);
   Object.assign(img.style,{left:'0',top:'0',width:'100%',height:'100%',transform:''});
   node.clip.style.transform=angle?'rotate('+angle+'deg)':'';
   node.clip.style.zIndex=String(1+draftLayerOrder.indexOf(sequence));
+  const numberMode=appliedPageNumberMode??$('#page-number-mode').value;
+  insideNumber.hidden=numberMode!=='inside';outsideNumber.hidden=numberMode!=='outside';
+  if(numberMode==='inside'){
+    const size=InvoicePrototype.pageNumberSize(b,'inside'),pad=Math.max(5,size*.65);
+    Object.assign(insideNumber.style,{right:(pad/b.width*100)+'%',bottom:(pad/b.height*100)+'%',fontSize:(size/g.W*100)+'cqw'});
+  }else if(numberMode==='outside'){
+    const size=InvoicePrototype.pageNumberSize(b,'outside'),point=InvoicePrototype.pageNumberPlacement(b,angle,'outside',size);
+    Object.assign(outsideNumber.style,{left:(point.x/g.W*100)+'%',top:((g.H-point.y-size)/g.H*100)+'%',fontSize:(size/g.W*100)+'cqw',transform:'translateX(-100%)',zIndex:node.clip.style.zIndex});
+  }
   positionOnPaper(selection,b,g.H,g.W);selection.style.transform=angle?'rotate('+angle+'deg)':'';
   selection.hidden=sequence!==selectedSource;selection.classList.toggle('rotation-snapped',dragState?.kind==='rotate'&&dragState.sequence===sequence&&dragState.snapped);
   badge.textContent=scaleText(pct)+' · '+angle+'°';
   node.clip.setAttribute('aria-pressed',String(sequence===selectedSource));
-  node.clip.setAttribute('aria-label',(sequence===selectedSource?'已选中，按 Delete 或 Enter 删除：':'选择内容：')+row.file+'，原第 '+row.sourcePage+' 页');
+  node.clip.setAttribute('aria-label',(sequence===selectedSource?'已选中，按 Delete、退格键或 Enter 删除：':'选择内容：')+row.file+'，原第 '+row.sourcePage+' 页');
   selection.querySelectorAll('button').forEach(button=>button.disabled=busy||layoutSettingsPending()||!!dragState);
   node.clip.classList.toggle('moving',dragState?.sequence===sequence&&dragState.kind==='move');
 }

@@ -46,6 +46,7 @@ main{max-width:none;margin:0;padding:0}
 .swiss-choices button[aria-pressed=true]{background:#fae9e5;color:#b62e24;font-weight:700}
 .swiss-choices button:hover:not([aria-pressed=true]){background:#f5f2ef}
 .swiss-orientation button{min-width:58px}
+.swiss-page-number button{min-width:54px}
 .segment-settings{margin:12px 0 0;padding:12px 0 0;border-top:1px solid #d9d7d2}
 #segments-toggle{width:100%;display:flex;align-items:center;gap:7px;padding:4px 0;border:0;background:transparent;color:var(--ink);font-size:15px;font-weight:700;text-align:left}
 .segment-badge{min-width:18px;height:18px;padding:0 5px;display:inline-flex;align-items:center;justify-content:center;border-radius:9px;background:#eeedea;color:#555;font:700 11px/1 var(--latin)}

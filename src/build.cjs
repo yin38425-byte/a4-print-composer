@@ -25,8 +25,9 @@ html=html.replace('本地处理，不上传文件。','文件仅在本机处理�
 html=html.replace('暂不支持 OFD、加密 PDF 和旋转 PDF 页。','Word/RTF、Excel与PPT需要本机有相应的桌面Word/Excel/PowerPoint或可用的WPS转换接口。复杂版式与字体替代需检查预览。暂不支持带宏或加密文档、OFD及旋转PDF页。');
 html=html.replace('<option value="4">4 页内容</option>','<option value="4">4 页内容</option><option value="6">6 页内容</option><option value="8">8 页内容</option>');
 html=html.replace('<div class="spec"><span>纸张</span><strong>A4 · 纵向</strong></div>','<div class="field"><label for="orientation">A4 纸张方向</label><select id="orientation"><option value="portrait">纵向 · 210 × 297 mm</option><option value="landscape">横向 · 297 × 210 mm</option></select></div>');
+html=html.replace('<div class="field"><label for="orientation">A4 纸张方向</label><select id="orientation"><option value="portrait">纵向 · 210 × 297 mm</option><option value="landscape">横向 · 297 × 210 mm</option></select></div>','<div class="field"><label for="orientation">A4 纸张方向</label><select id="orientation"><option value="portrait">纵向 · 210 × 297 mm</option><option value="landscape">横向 · 297 × 210 mm</option></select></div><div class="field"><label for="page-number-mode">原文件页码</label><select id="page-number-mode"><option value="off">不显示</option><option value="inside">页内</option><option value="outside">页外</option></select></div>');
 if(!html.includes("['files','layout','clear']"))throw Error('File controls integration point changed');
-html=html.replace("['files','layout','clear']","['files','layout','orientation','clear']");
+html=html.replace("['files','layout','clear']","['files','layout','orientation','page-number-mode','clear']");
 html=html.replace('文件顺序 → 原始页码','生成后可拖动交换');
 const diagram=html.match(/function updateDiagram\(\)[^\r\n]+/g);
 if(diagram?.length!==1)throw Error('Diagram integration point changed');
@@ -54,6 +55,13 @@ const conversionCache=new WeakMap();
 const conversionByDigest=new Map();
 const conversionCacheLimit=64*1024*1024;
 let conversionCacheBytes=0;
+async function cachedOfficeResponse(ext,digest,headers){
+ try{
+  const response=await fetch('./conversion-cache/'+ext+'/'+digest,{headers});
+  if(response.status===200)return await response.arrayBuffer();
+ }catch{}
+ return null;
+}
 function convertedOfficeFile(f,ext){
  const cached=conversionCache.get(f);
  if(cached)return cached;
@@ -63,9 +71,14 @@ function convertedOfficeFile(f,ext){
  else{
   entry={size:0,pending:true,promise:null};
   entry.promise=(async()=>{
-   const response=await fetch('./convert/'+ext,{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Local-Token':'__SESSION_TOKEN__'},body:f.bytes});
-   if(!response.ok)throw Error(await response.text());
-   const bytes=await response.arrayBuffer();
+   const headers={'X-Local-Token':'__SESSION_TOKEN__'};
+   let bytes;
+   if(/^[a-f0-9]{64}$/.test(f.digest))bytes=await cachedOfficeResponse(ext,f.digest,headers);
+   if(!bytes){
+    const response=await fetch('./convert/'+ext,{method:'POST',headers:{...headers,'Content-Type':'application/octet-stream'},body:f.bytes});
+    if(!response.ok)throw Error(await response.text());
+    bytes=await response.arrayBuffer();
+   }
    return ['doc','docx','rtf'].includes(ext)?await trimWordTrailingBlankPages(bytes):{bytes,skipped:0};
   })();
   conversionByDigest.set(key,entry);
@@ -109,7 +122,7 @@ async function prepareMixed(files,{quiet=false}={}){
   try{
    const converted=await convertedOfficeFile(f,ext);
    out[i]={name:f.name,formatName:'converted.pdf',bytes:converted.bytes,skippedTrailingBlankPages:converted.skipped,duplicateChecked:f.duplicateChecked};
-  }catch(e){out[i]={name:f.name,bytes:f.bytes,error:'未排入：'+e.message};}
+  }catch(e){out[i]={name:f.name,retryInput:f,error:'未排入：'+e.message};}
   finally{completed++;report();}
  }
  if(total)report();

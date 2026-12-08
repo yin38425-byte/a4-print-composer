@@ -79,7 +79,13 @@ async function generateWithSegmentForm(){
   let next;
   try{next=readSegmentForm();}
   catch(e){$('#segment-message').textContent=e.message;return;}
-  if(preparedForAdjustment&&(JSON.stringify(next)!==JSON.stringify(draftSegments)||layoutSettingsPending())){
+  if(preparedForAdjustment){
+    const settingsChanged=JSON.stringify(next)!==JSON.stringify(draftSegments)||layoutSettingsPending();
+    if(!settingsChanged){
+      const retry=preparedForAdjustment.some(file=>file.retryInput);
+      if(retry||adjustmentPending())await generatePrint(true,retry);
+      return;
+    }
     let plan;
     try{plan=InvoicePrototype.pagePlan(draftOrder.length,Number($('#layout').value),effectiveSegments(draftOrder.length,next),$('#orientation').value);}
     catch(e){$('#segment-message').textContent=e.message;return;}
@@ -88,7 +94,7 @@ async function generateWithSegmentForm(){
     if(changed>=0)for(const id of draftOrder.slice(changed)){delete draftScales[id];delete draftOffsets[id];delete draftAngles[id];}
     draftSegments=next;applyOrder();renderSegmentForm();
     if(changedState(before,editorState())){undoHistory.push(before);redoHistory=[];}
-    await generatePrint(true);
+    await generatePrint(true,true);
     return;
   }
   draftSegments=next;renderSegmentForm();

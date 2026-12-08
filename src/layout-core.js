@@ -60,19 +60,41 @@
     const cx=box.x+box.width/2,cy=box.y+box.height/2;
     return {x:cx-co*box.width/2+si*box.height/2,y:cy-si*box.width/2-co*box.height/2};
   }
+  function pageNumberSize(box,mode){
+    const side=Math.min(box.width,box.height);
+    return mode==='inside'?Math.max(7,Math.min(12,side/20)):Math.max(7,Math.min(9,side/24));
+  }
+  function pageNumberPlacement(box,angle,mode,size,textWidth=0){
+    if(!['inside','outside'].includes(mode))throw new Error('页码位置无效');
+    const radians=-rotationAngle(angle)*Math.PI/180,co=Math.cos(radians),si=Math.sin(radians);
+    const cx=box.x+box.width/2,cy=box.y+box.height/2;
+    if(mode==='outside'){
+      const right=cx+(Math.abs(co)*box.width+Math.abs(si)*box.height)/2;
+      const bottom=cy-(Math.abs(si)*box.width+Math.abs(co)*box.height)/2;
+      return {x:right-textWidth,y:bottom-size-4,rotate:0};
+    }
+    const pad=Math.max(5,size*.65),x=box.x+box.width-pad-textWidth,y=box.y+pad;
+    const dx=x-cx,dy=y-cy;
+    return {x:cx+co*dx-si*dy,y:cy+si*dx+co*dy,rotate:-rotationAngle(angle)};
+  }
   async function arrange(PDFLib, inputs, perPage=2, options={}) {
     const {PDFDocument}=PDFLib;
     const out=await PDFDocument.create();
     const entries=[], rejected=[], seen=new Set();
+    const checkDuplicates=inputs.some(input=>!input.duplicateChecked&&!input.error);
+    const pageNumberMode=options.pageNumberMode||'off';
+    if(!['off','inside','outside'].includes(pageNumberMode))throw new Error('原文件页码选项无效');
     paperLayout(perPage,options.orientation);
     for (const input of inputs) {
       try {
         if(input.error) throw inputError(input.error);
         const bytes=new Uint8Array(input.bytes),formatName=input.formatName||input.name;
         if (bytes.length>100*1024*1024) throw inputError('文件超过100MB，请压缩文件或拆分后重试');
-        const key=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).map(v=>v.toString(16).padStart(2,'0')).join('');
-        if (seen.has(key)&&!input.duplicateChecked) { rejected.push({file:input.name,reason:'完全相同的文件，本次不重复排入'}); continue; }
-        seen.add(key);
+        if(checkDuplicates){
+          const key=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))).map(v=>v.toString(16).padStart(2,'0')).join('');
+          if (seen.has(key)&&!input.duplicateChecked) { rejected.push({file:input.name,reason:'完全相同的文件，本次不重复排入'}); continue; }
+          seen.add(key);
+        }
         if (/\.pdf$/i.test(formatName)) {
           const doc=await PDFDocument.load(bytes);
           if(doc.getPageCount()>MAX_SOURCE_PAGES) throw inputError('单文件超过'+MAX_SOURCE_PAGES+'页，请拆分后重试');
@@ -120,6 +142,7 @@
     if(options.appendRemaining){const included=new Set(layerOrder);for(let id=1;id<=entries.length;id++)if(!included.has(id))layerOrder.push(id);}
     if(layerOrder.length!==entries.length)throw new Error('层次顺序无效，请重新生成');
     const layerRank=new Map(layerOrder.map((id,i)=>[id,i])),sheetRows=new Map();
+    const numberFont=pageNumberMode==='off'?null:await out.embedFont(PDFLib.StandardFonts.Helvetica);
     for(let i=0;i<order.length;i++) {
       const sequence=order[i],e=entries[sequence-1],placement=plan[i],slot=placement.slot-1;
       const axes=scaleAxes(options.scales?.[sequence]??100),zoomPercent=axes.x===axes.y?axes.x:null,angle=rotationAngle(options.angles?.[sequence]??0);
@@ -133,9 +156,14 @@
       for(const {sequence,e,b,angle} of sheet.rows.sort((a,b)=>layerRank.get(a.sequence)-layerRank.get(b.sequence))){
         const rotated=angle?{...imagePlacement(b,angle),width:b.width,height:b.height,rotate:PDFLib.degrees(-angle)}:b;
         if(e.kind==='pdf')page.drawPage(e.image,rotated);else page.drawImage(e.image,rotated);
+        if(numberFont){
+          const label=String(e.sourcePage),size=pageNumberSize(b,pageNumberMode);
+          const point=pageNumberPlacement(b,angle,pageNumberMode,size,numberFont.widthOfTextAtSize(label,size));
+          page.drawText(label,{x:point.x,y:point.y,size,font:numberFont,color:PDFLib.rgb(.16,.16,.16),rotate:PDFLib.degrees(point.rotate)});
+        }
       }
     }    return {bytes:await out.save(),manifest,rejected,previewBytes};
   }
-  root.InvoicePrototype={arrange,geometry,paperLayout,normalizeSegments,pagePlan,MAX_SOURCE_PAGES,MAX_OUTPUT_SHEETS};
+  root.InvoicePrototype={arrange,geometry,paperLayout,normalizeSegments,pagePlan,pageNumberSize,pageNumberPlacement,MAX_SOURCE_PAGES,MAX_OUTPUT_SHEETS};
   if(typeof module!=='undefined')module.exports=root.InvoicePrototype;
 })(typeof globalThis!=='undefined'?globalThis:this);

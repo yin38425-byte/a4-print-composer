@@ -92,7 +92,17 @@ const out=path.resolve(process.argv[2]||path.join(__dirname,'../artifacts/worksp
  await layoutPage.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await layoutPage.locator('.editable-paper').count(),1);assert.equal(await columns(),1);
  const offset=await layoutPage.evaluate(()=>{const canvas=document.querySelector('.canvas').getBoundingClientRect(),paper=document.querySelector('.editable-paper').getBoundingClientRect();return Math.abs((paper.left+paper.right-canvas.left-canvas.right)/2)});
  assert(offset<5,'paper should be centered after deletion leaves one sheet');
- await layoutPage.locator('#direct-undo').click();await layoutPage.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await layoutPage.locator('.editable-paper').count(),2);assert.equal(await columns(),2);await layoutPage.close();
+ await layoutPage.locator('#direct-undo').click();await layoutPage.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await layoutPage.locator('.editable-paper').count(),2);assert.equal(await columns(),2);
+ await layoutPage.locator('.source-clip[data-source-id="3"]').click();await layoutPage.keyboard.press('Backspace');
+ await layoutPage.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await layoutPage.locator('.source-clip[data-source-id="3"]').count(),0,'Backspace removes the selected print page');
+ assert.equal(await layoutPage.locator('#list li').count(),1,'deleting a print page keeps the imported file');
+ await layoutPage.locator('#direct-undo').click();await layoutPage.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await layoutPage.locator('.source-clip[data-source-id="3"]').count(),1);
+ await layoutPage.locator('.source-clip[data-source-id="3"]').click();await layoutPage.keyboard.press('Enter');
+ await layoutPage.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await layoutPage.locator('.source-clip[data-source-id="3"]').count(),0,'Enter still removes the selected print page');
+ await layoutPage.locator('#direct-undo').click();await layoutPage.waitForFunction(()=>!busy&&!adjustmentPending());
+ await layoutPage.locator('.source-clip[data-source-id="3"]').click();await layoutPage.locator('.selection-box:not([hidden]) .delete-source').click();
+ await layoutPage.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await layoutPage.locator('.source-clip[data-source-id="3"]').count(),0,'the delete icon still removes the selected print page');
+ await layoutPage.locator('#direct-undo').click();await layoutPage.waitForFunction(()=>!busy&&!adjustmentPending());await layoutPage.close();
  const appendPage=await browser.newPage({viewport:{width:1560,height:1050}});
  appendPage.on('pageerror',e=>errors.push(e.message));
  await appendPage.goto('http://127.0.0.1:'+server.address().port);

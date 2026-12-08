@@ -27,6 +27,24 @@ const file=(name,digest,value)=>({name,bytes:new Uint8Array([value]).buffer,dige
  fail=false;assert.equal((await ctx.prepareMixed([broken]))[0].formatName,'converted.pdf');
  assert.equal(calls,3,'failed conversions can be retried');
 
+ const digest='a'.repeat(64),hitCalls=[];
+ const diskHit=context(async (url,options)=>{
+  hitCalls.push({url,method:options.method});
+  return {status:200,arrayBuffer:async()=>new Uint8Array([5]).buffer};
+ });
+ assert.equal(new Uint8Array((await diskHit.prepareMixed([file('cached.pptx',digest,5)]))[0].bytes)[0],5);
+ assert.deepEqual(hitCalls,[{url:'./conversion-cache/pptx/'+digest,method:undefined}]);
+ for(const cacheFailure of [false,true]){
+  const requests=[];
+  const ctx=context(async(url,options)=>{
+   requests.push(url);
+   if(!options.method){if(cacheFailure)throw Error('cache unavailable');return {status:204};}
+   return {ok:true,arrayBuffer:async()=>new Uint8Array([6]).buffer};
+  });
+  assert.equal((await ctx.prepareMixed([file('cold.pptx',digest,6)]))[0].formatName,'converted.pdf');
+  assert.deepEqual(requests,['./conversion-cache/pptx/'+digest,'./convert/pptx']);
+ }
+
  let resolvePrefetch,prefetchCalls=0;
  const prefetched=context(()=>{prefetchCalls++;return new Promise(resolve=>{resolvePrefetch=resolve;});});
  const ahead=file('ahead.docx','ahead',9);

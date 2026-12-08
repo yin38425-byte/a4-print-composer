@@ -9,7 +9,7 @@ const helperSource=path.join(dest,'LocalLayout.generated.cs');
 const helperTemplate=fs.readFileSync(path.join(root,'src/LocalLayout.cs'),'utf8');
 if(!helperTemplate.includes('__APP_VERSION__'))throw Error('Helper version placeholder missing');
 fs.writeFileSync(helperSource,helperTemplate.replaceAll('__APP_VERSION__',version));
-try{run(compiler,['/nologo','/target:winexe','/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/out:'+path.join(dest,'启动文档拼版.exe'),helperSource]);}
+try{run(compiler,['/nologo','/target:winexe','/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/out:'+path.join(dest,'启动文档拼版.exe'),helperSource,path.join(root,'src/ConversionDiskCache.cs')]);}
 finally{fs.rmSync(helperSource,{force:true});}
 run(compiler,['/nologo','/target:exe','/r:Microsoft.CSharp.dll','/r:System.Core.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/out:'+path.join(dest,'OfficeConvert.exe'),path.join(root,'src/OfficeConvert.cs')]);
 const guide=fs.readFileSync(path.join(root,'src/使用说明.txt'),'utf8');

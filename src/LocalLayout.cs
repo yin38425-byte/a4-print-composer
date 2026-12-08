@@ -12,6 +12,7 @@ using System.Windows.Forms;
 public static class LocalLayout {
     static TcpListener listener;
     static string root, token, origin;
+    static ConversionDiskCache conversionCache;
     static volatile bool running=true;
     // Each Office family has its own COM server. Keep conversions within one
     // family serialized while allowing mixed Word/Excel/PowerPoint batches.
@@ -30,6 +31,8 @@ public static class LocalLayout {
                 throw new FileNotFoundException("请先完整解压交付包，再打开启动程序。index.html与OfficeConvert.exe需要和启动程序放在一起。");
             string runtime=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LocalLayout");
             Directory.CreateDirectory(runtime);
+            var cachePath=headless&&args.Length>1?Path.GetFullPath(args[1]):Path.Combine(runtime,"ConversionCache");
+            conversionCache=new ConversionDiskCache(cachePath,Path.Combine(root,"OfficeConvert.exe"));
             token=Guid.NewGuid().ToString("N");
             listener=new TcpListener(IPAddress.Loopback,0); listener.Start(8);
             origin="http://127.0.0.1:"+((IPEndPoint)listener.LocalEndpoint).Port;
@@ -45,7 +48,13 @@ public static class LocalLayout {
                 var text=new Label {Text="本地助手正在运行 · v"+AppVersion+"\n\nWord、Excel、PPT、PDF、图片可在浏览器中一起排版。\n处理文件时请保留此窗口；关闭后停止转换服务。",Dock=DockStyle.Fill,Padding=new Padding(20),AutoSize=false};
                 var address=new TextBox {Text=url,ReadOnly=true,Dock=DockStyle.Bottom};
                 var button=new Button {Text="打开排版页面",Dock=DockStyle.Bottom,Height=38};
-                button.Click+=(s,e)=>OpenBrowser(url); form.Controls.Add(text); form.Controls.Add(address); form.Controls.Add(button);
+                var clearCache=new Button {Text="清除转换缓存",Dock=DockStyle.Bottom,Height=32};
+                clearCache.Click+=(s,e)=>{
+                    try {conversionCache.Clear();MessageBox.Show("已清除本机现有的转换缓存。","文档拼版");}
+                    catch(IOException){MessageBox.Show("缓存正在使用中，请稍后再试。","文档拼版");}
+                    catch(UnauthorizedAccessException){MessageBox.Show("暂时没有清除缓存的权限。","文档拼版");}
+                };
+                button.Click+=(s,e)=>OpenBrowser(url); form.Controls.Add(text); form.Controls.Add(address); form.Controls.Add(clearCache); form.Controls.Add(button);
                 form.Shown+=(s,e)=>OpenBrowser(url); Application.Run(form);
             }
         } catch(Exception e) {
@@ -68,6 +77,14 @@ public static class LocalLayout {
         byte[] h=Encoding.ASCII.GetBytes(headers);stream.Write(h,0,h.Length);stream.Write(body,0,body.Length);
     }
     static void Fail(NetworkStream s,int code,string message){Reply(s,code,"text/plain; charset=utf-8",Encoding.UTF8.GetBytes(message));}
+    static bool SupportedExtension(string ext) {
+        return ext=="docx"||ext=="doc"||ext=="rtf"||ext=="xls"||ext=="xlsx"||ext=="ppt"||ext=="pptx";
+    }
+    static string OfficeEngine(string ext) {
+        if(ext=="ppt"||ext=="pptx")return Type.GetTypeFromProgID("PowerPoint.Application")!=null?"PowerPoint.Application":"KWPP.Application";
+        if(ext=="xls"||ext=="xlsx")return Type.GetTypeFromProgID("Excel.Application")!=null?"Excel.Application":"KET.Application";
+        return Type.GetTypeFromProgID("Word.Application")!=null?"Word.Application":"KWPS.Application";
+    }
     static void Handle(TcpClient client) {
         using(client) {client.ReceiveTimeout=15000;client.SendTimeout=15000;using(var s=client.GetStream())try {
             var header=new List<byte>();int b;
@@ -96,9 +113,21 @@ public static class LocalLayout {
                 Reply(s,200,name.EndsWith(".mjs")?"text/javascript; charset=utf-8":"application/octet-stream",File.ReadAllBytes(file));return;
             }
             string auth;
-            if(req[0]!="POST"||!req[1].StartsWith("/"+token+"/convert/")||!fields.TryGetValue("X-Local-Token",out auth)||auth!=token){Fail(s,403,"请求未授权");return;}
+            if(!fields.TryGetValue("X-Local-Token",out auth)||auth!=token){Fail(s,403,"请求未授权");return;}
+            var cachePrefix="/"+token+"/conversion-cache/";
+            if(req[0]=="GET"&&req[1].StartsWith(cachePrefix,StringComparison.Ordinal)){
+                var parts=req[1].Substring(cachePrefix.Length).Split('/');
+                if(parts.Length!=2||!SupportedExtension(parts[0])||!System.Text.RegularExpressions.Regex.IsMatch(parts[1],@"\A[a-f0-9]{64}\z")){
+                    Fail(s,400,"转换缓存请求无效");return;
+                }
+                var cached=conversionCache.Read(conversionCache.Key(OfficeEngine(parts[0]),parts[0],parts[1]));
+                if(cached!=null)Reply(s,200,"application/pdf",cached);
+                else Reply(s,204,"application/pdf",new byte[0]);
+                return;
+            }
+            if(req[0]!="POST"||!req[1].StartsWith("/"+token+"/convert/",StringComparison.Ordinal)){Fail(s,403,"请求未授权");return;}
             string ext=req[1].Substring(("/"+token+"/convert/").Length);
-            if(ext!="docx"&&ext!="doc"&&ext!="rtf"&&ext!="xls"&&ext!="xlsx"&&ext!="ppt"&&ext!="pptx"){Fail(s,415,"支持 DOCX、DOC、RTF、XLS、XLSX、PPT、PPTX");return;}
+            if(!SupportedExtension(ext)){Fail(s,415,"支持 DOCX、DOC、RTF、XLS、XLSX、PPT、PPTX");return;}
             int length;string len;
             if(!fields.TryGetValue("Content-Length",out len)||!int.TryParse(len,out length)||length<1||length>MaxBytes){Fail(s,413,"文件应为1字节至100MB");return;}
             var data=new byte[length];int read=0;while(read<length){int n=s.Read(data,read,length-read);if(n==0)throw new IOException("文件未传完");read+=n;}
@@ -107,22 +136,31 @@ public static class LocalLayout {
             // A second file of the same family waits for Office to finish closing.
             // The first PDF can already be delivered while that cleanup continues.
             if(!Monitor.TryEnter(conversionLock,300000)){Fail(s,409,"同类型文档仍在转换，请稍后重试");return;}
-            try{ConvertDocument(data,ext,pdf=>Reply(s,200,"application/pdf",pdf));}finally{Monitor.Exit(conversionLock);}
+            try{
+                var engine=OfficeEngine(ext);
+                var key=conversionCache.Key(engine,ext,ConversionDiskCache.Hash(data));
+                var cached=conversionCache.Read(key);
+                if(cached!=null){Reply(s,200,"application/pdf",cached);return;}
+                ConvertDocument(data,ext,engine,pdf=>{
+                    conversionCache.Write(key,pdf);
+                    Reply(s,200,"application/pdf",pdf);
+                });
+            }finally{Monitor.Exit(conversionLock);}
         }catch(Exception e){try{Fail(s,422,e.Message);}catch{}}}}
-    static void ConvertDocument(byte[] data,string ext,Action<byte[]> onReady) {
+    static void ConvertDocument(byte[] data,string ext,string engine,Action<byte[]> onReady) {
         string job=Path.Combine(Path.GetTempPath(),"local-layout-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(job);
         try {
             string input=Path.Combine(job,"input."+ext), output=Path.Combine(job,"output.pdf");File.WriteAllBytes(input,data);
-            bool spreadsheet=ext=="xls"||ext=="xlsx";
-            bool presentation=ext=="ppt"||ext=="pptx";
-            string engine=presentation?(Type.GetTypeFromProgID("PowerPoint.Application")!=null?"PowerPoint.Application":"KWPP.Application"):spreadsheet?(Type.GetTypeFromProgID("Excel.Application")!=null?"Excel.Application":"KET.Application"):(Type.GetTypeFromProgID("Word.Application")!=null?"Word.Application":"KWPS.Application");
             var info=new ProcessStartInfo(Path.Combine(root,"OfficeConvert.exe"),"\""+input+"\" \""+output+"\" "+engine) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardError=true,RedirectStandardOutput=true};
             using(var process=Process.Start(info)) {
+                var errors=new StringBuilder();
+                process.ErrorDataReceived+=(sender,e)=>{if(e.Data!=null)lock(errors){if(errors.Length<8192)errors.AppendLine(e.Data);}};
+                process.BeginErrorReadLine();
                 var ready=Task.Factory.StartNew(()=>process.StandardOutput.ReadLine());
                 if(!ready.Wait(300000)){process.Kill();throw new Exception("文档转换超时，未生成结果。请检查是否有办公软件弹窗，或文档过于复杂。");}
                 if(ready.Result!="OK") {
-                    process.WaitForExit();
-                    string error=process.StandardError.ReadToEnd();
+                    if(process.WaitForExit(5000))process.WaitForExit();else process.Kill();
+                    string error;lock(errors)error=errors.ToString();
                     throw new Exception(String.IsNullOrWhiteSpace(error)?"办公软件转换失败，请确认相应桌面版可正常使用":error);
                 }
                 // The export is complete, but Office shutdown can take many seconds,
