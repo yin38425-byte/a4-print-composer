@@ -3,12 +3,12 @@ const {geometry,paperLayout,pagePlan}=require('./layout-core');
 const fields=new Map(),stats={converted:0,previewed:0,exports:0,fail:false},nodes=new Map();
 const classes=()=>{const set=new Set();return {add:c=>set.add(c),remove:(...cs)=>cs.forEach(c=>set.delete(c)),contains:c=>set.has(c),toggle:(c,on)=>on?set.add(c):set.delete(c)}};
 const el=()=>({value:'2',style:{},hidden:false,disabled:false,children:[],classList:classes(),replaceChildren(){this.children=[]},append(...cs){this.children.push(...cs)},get lastElementChild(){return this.children.at(-1)},removeAttribute(){},setAttribute(){},remove(){},focus(){}});
-const $=s=>{if(!fields.has(s))fields.set(s,el());return fields.get(s)};$('#orientation').value='portrait';
+const $=s=>{if(!fields.has(s))fields.set(s,el());return fields.get(s)};$('#orientation').value='portrait';$('#page-number-mode').value='off';
 const rows=[1,2,3].map(id=>({sequence:id,position:id,sourcePage:id,outputPage:Math.ceil(id/2),slot:(id-1)%2+1,width:500,height:200,file:'a.docx'}));
 const rebuild=rs=>{for(const row of rs)nodes.set(row.sequence,{paper:{getBoundingClientRect:()=>({left:row.position*200,right:row.position*200+190,top:0,bottom:390,width:595.28})},border:{getBoundingClientRect:()=>({left:row.position*200,right:row.position*200+190,top:0,bottom:390,width:190,height:390}),classList:classes()},clip:Object.assign(el(),{getBoundingClientRect:()=>({left:row.position*200,right:row.position*200+190,top:0,bottom:390,width:190,height:390})}),img:{src:'blob:synthetic'},row})};rebuild(rows);
 const documentListeners=new Map();
 const ctx=vm.createContext({$,console,Blob,structuredClone,PDFLib:{},editorNodes:nodes,paintDirectSource:()=>{},rebuildDirectPapers:rebuild,
- DirectGeometry:require('./direct-geometry'),window:{scrollY:0,innerWidth:1000,innerHeight:800},document:{createElement:el,body:el(),addEventListener:(n,f)=>documentListeners.set(n,f),removeEventListener:n=>documentListeners.delete(n)},URL:{createObjectURL:()=>`blob:${Math.random()}`,revokeObjectURL:()=>{}},
+ DirectGeometry:require('./direct-geometry'),window:{scrollY:0,innerWidth:1000,innerHeight:800,addEventListener(){}},document:{createElement:el,body:el(),addEventListener:(n,f)=>documentListeners.set(n,f),removeEventListener:n=>documentListeners.delete(n)},URL:{createObjectURL:()=>`blob:${Math.random()}`,revokeObjectURL:()=>{}},
  prepareMixed:async f=>{stats.converted++;return f},renderDirectPreview:async()=>{stats.previewed++},disposeDirectPreview:()=>{},fitPreviewPage:()=>{},updateDiagram:()=>{},sizePreview:()=>{},uploadNotice:()=>{},uploadIssues:()=>{},
  InvoicePrototype:{geometry,paperLayout,pagePlan,arrange:async(lib,files,layout,opt)=>{
   stats.exports++;if(stats.fail)throw Error('export failed');const order=opt.order??[1,2,3];
@@ -61,7 +61,7 @@ if(kind==='move'&&to[0]===620)assert.equal(run('dragState.target'),null,'edge ov
  }
  stats.fail=true;await drag('move',[300,300],[310,300]);assert.equal($('#direct-retry').hidden,false);assert.equal($('#downloads').style.visibility,'hidden');
  stats.fail=false;await $('#direct-retry').onclick();assert.equal($('#downloads').hidden,false);assert.equal(stats.converted,1);
- await $('#direct-reset-all').onclick();assert.deepEqual(plain('editorState()'),{scales:{},offsets:{},angles:{},order:[1,2,3],layers:[1,2,3],segments:[]});
+ await $('#direct-reset-all').onclick();assert.deepEqual(plain('editorState()'),{scales:{},offsets:{},angles:{},order:[1,2,3],layers:[1,2,3],segments:[],removedFiles:[],settings:{layout:2,orientation:'portrait',pageNumbers:'off'}});
  const convertedBeforeLayout=stats.converted,previewedBeforeLayout=stats.previewed;
  $('#layout').value='4';$('#layout').onchange({});
  assert.equal(run('preparedForAdjustment!==null'),true,'changing pages per sheet retains the prepared document');

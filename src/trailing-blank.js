@@ -19,10 +19,11 @@ async function trimWordTrailingBlankPages(bytes){
       const pixels=context.getImageData(0,0,canvas.width,canvas.height).data;
       let darkPixels=0;
       for(let i=0;i<pixels.length;i+=4){
-        if(Math.min(pixels[i],pixels[i+1],pixels[i+2])<252){darkPixels++;break;}
+        if(Math.min(pixels[i],pixels[i+1],pixels[i+2])<255){darkPixels++;break;}
       }
+      const hasText=!darkPixels&&(await page.getTextContent()).items.some(item=>item.str?.trim());
       canvas.width=canvas.height=0;page.cleanup();
-      if(darkPixels)break;
+      if(darkPixels||hasText)break;
       skipped++;
     }
   }finally{await task.destroy();}

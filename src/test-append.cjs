@@ -16,7 +16,12 @@ const choice=async keep=>{for(let i=0;i<200&&!run('duplicateDecision');i++)await
  await load([file('oversize.pdf',100*1024*1024+1)]);assert.equal(run('inputs.length'),6);assert.match(run('lastError'),/100.01 MB/);
  await load([file('boundary.pdf',100*1024*1024)]);assert.equal(run('inputs.length'),7);
  await load([{name:'broken.pdf',size:1,arrayBuffer:async()=>{throw Error('read')}}]);assert.equal(run('inputs.length'),7);assert.match(run('lastError'),/broken.pdf/);
- await load(Array.from({length:94},(_,i)=>file('extra'+i)));assert.equal(run('inputs.length'),7,'limit failure preserves existing inputs');
+ await load(Array.from({length:94},(_,i)=>file('extra'+i+'.pdf')));assert.equal(run('inputs.length'),7,'limit failure preserves existing inputs');
+ await load([file('unsupported.txt'),file('oversize.pdf',100*1024*1024+1),file('ready.pdf')]);
+ assert.equal(run('inputs.map(f=>f.name).at(-1)'),'ready.pdf');assert.match(run('lastError'),/unsupported\.txt[\s\S]*oversize\.pdf/);
+ await load(Array.from({length:6},(_,i)=>file('size-'+i+'.pdf',100*1024*1024)));
+ assert.equal(run('inputs.filter(f=>f.name.startsWith("size-")).length'),4);
+ assert.match(run('lastError'),/512 MB/);
  const P=require('pdf-lib'),core=require('./layout-core');const d=await P.PDFDocument.create();d.addPage().drawText('original');const bytes=await d.save();
  const kept=await core.arrange(P,[{name:'a.pdf',bytes,duplicateChecked:true},{name:'copy.pdf',bytes,duplicateChecked:true}]);assert.equal(kept.manifest.length,2);assert.equal(kept.rejected.length,0);
  console.log('PASS: content-based duplicate choices, same-batch duplicates, renamed duplicates, preserved output, limits, kept duplicates exported');

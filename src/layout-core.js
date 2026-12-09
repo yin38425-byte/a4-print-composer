@@ -77,6 +77,126 @@
     const dx=x-cx,dy=y-cy;
     return {x:cx+co*dx-si*dy,y:cy+si*dx+co*dy,rotate:-rotationAngle(angle)};
   }
+  const sourceCache=new WeakMap();
+  const artworkCache=new WeakMap();
+  function readSource(PDFLib,input,bytes,formatName){
+    const cached=sourceCache.get(input);
+    if(cached&&cached.bytes===input.bytes&&cached.formatName===formatName)return cached.pages;
+    const pages=(async()=>{
+      if(/\.pdf$/i.test(formatName)){
+        const doc=await PDFLib.PDFDocument.load(bytes);
+        if(doc.getPageCount()>MAX_SOURCE_PAGES)throw inputError('单文件超过'+MAX_SOURCE_PAGES+'页，请拆分后重试');
+        return doc.getPages().map((page,i)=>{
+          const media=page.getMediaBox();
+          const clip={left:media.x,bottom:media.y,right:media.x+media.width,top:media.y+media.height};
+          if(clip.right<=clip.left||clip.top<=clip.bottom)throw inputError('第 '+(i+1)+' 页的裁切范围无效');
+          const angle=(page.getRotation().angle%360+360)%360;
+          if(angle%90)throw inputError('第 '+(i+1)+' 页的旋转角度无效');
+          const {left,bottom,right,top}=clip,swap=angle===90||angle===270;
+          const matrix=angle===90?[0,-1,1,0,-bottom,right]:angle===180?[-1,0,0,-1,right,top]:angle===270?[0,1,-1,0,top,-left]:[1,0,0,1,-left,-bottom];
+          return {kind:'pdf',page,clip,matrix,sourcePage:i+1,width:swap?top-bottom:right-left,height:swap?right-left:top-bottom};
+        });
+      }
+      if(/\.(png|jpe?g)$/i.test(formatName)){
+        const embedder=await (/\.png$/i.test(formatName)?PDFLib.PngEmbedder:PDFLib.JpegEmbedder).for(bytes);
+        return [{kind:'image',embedder,sourcePage:1,width:embedder.width,height:embedder.height}];
+      }
+      throw inputError('格式不支持，请选择PDF、PNG或JPG文件');
+    })();
+    sourceCache.set(input,{bytes:input.bytes,formatName,pages});
+    return pages;
+  }
+  function pageArtwork(PDFLib,page){
+    const cached=artworkCache.get(page);
+    if(cached)return cached;
+    const {PDFName,PDFPageLeaf}=PDFLib,original=page.node,ctx=original.context;
+    const contents=original.get(PDFName.of('Contents'))||ctx.obj([]);
+    const resources=original.Resources()||ctx.obj({});
+    // Embed only artwork, excluding annotations and references to other pages.
+    const node=PDFPageLeaf.fromMapWithContext(new Map([
+      [PDFName.of('Type'),PDFName.of('Page')],
+      [PDFName.of('MediaBox'),original.MediaBox()],
+      [PDFName.of('Resources'),removeUnusedXObjects(PDFLib,ctx,resources,contents)],
+      [PDFName.of('Contents'),contents]
+    ]),ctx,false);
+    artworkCache.set(page,node);
+    return node;
+  }
+  function removeUnusedXObjects(lib,ctx,resources,contents){
+    const {PDFName,PDFArray,PDFDict,PDFRawStream,PDFContentStream}=lib;
+    const xObjectKey=PDFName.of('XObject'),fontsKey=PDFName.of('Font');
+    try{
+      const xObjects=resources.lookupMaybe(xObjectKey,PDFDict);
+      if(!xObjects?.entries().length||resources.lookupMaybe(PDFName.of('Pattern'),PDFDict)?.entries().length)return resources;
+      const effects=resources.lookupMaybe(PDFName.of('ExtGState'),PDFDict);
+      if(effects?.entries().some(([,ref])=>ctx.lookup(ref)?.get?.(PDFName.of('SMask')) instanceof PDFDict))return resources;
+      const fonts=resources.lookupMaybe(fontsKey,PDFDict);
+      if(fonts?.entries().some(([,ref])=>ctx.lookup(ref)?.get?.(PDFName.of('Subtype'))===PDFName.of('Type3')))return resources;
+      const names=new Set(),scanned=new Set();
+      const scan=value=>{
+        const stream=ctx.lookup(value);
+        if(scanned.has(stream))return;
+        scanned.add(stream);
+        if(stream instanceof PDFArray){for(let i=0;i<stream.size();i++)scan(stream.get(i));return;}
+        const bytes=stream instanceof PDFRawStream?lib.decodePDFRawStream(stream).decode():stream instanceof PDFContentStream?stream.getUnencodedContents():null;
+        if(!bytes)throw new Error('Unsupported content stream');
+        const source=new TextDecoder().decode(bytes);
+        if(source.includes('\uFFFD'))throw new Error('Non-ASCII content name');
+        // Looking for all name tokens is conservative, including names in strings and comments.
+        for(const match of source.matchAll(/\/([^\s\x00()[\]<>/%]+)/g))names.add(PDFName.of(match[1]));
+      };
+      scan(contents);
+      const chosen=xObjects.clone(ctx);
+      for(const [key,ref] of xObjects.entries()){
+        if(!names.has(key)){chosen.delete(key);continue;}
+        const stream=ctx.lookup(ref);
+        if(stream?.dict.get(PDFName.of('Subtype'))===PDFName.of('Form'))return resources;
+      }
+      const copy=resources.clone(ctx);copy.set(xObjectKey,chosen);return copy;
+    }catch{return resources;}
+  }
+  async function embedSelected(PDFLib,dest,entries,ids){
+    const {PDFImage}=PDFLib;
+    const images=new Map(),pdfGroups=new Map();
+    for(const id of ids){
+      const entry=entries[id-1];
+      if(entry.kind==='image'){
+        const image=PDFImage.of(dest.context.nextRef(),dest,entry.embedder);
+        await image.embed();images.set(id,image);continue;
+      }
+      const node=pageArtwork(PDFLib,entry.page),ctx=node.context;
+      if(!pdfGroups.has(ctx))pdfGroups.set(ctx,[]);
+      pdfGroups.get(ctx).push({id,node,clip:entry.clip,matrix:entry.matrix});
+    }
+    for(const group of pdfGroups.values()){
+      const forms=await dest.embedPages(group,group.map(x=>x.clip),group.map(x=>x.matrix));
+      group.forEach(({id},i)=>images.set(id,forms[i]));
+    }
+    return images;
+  }
+  function drawSource(page,entry,image,box){
+    if(entry.kind==='image')page.drawImage(image,box);
+    else{
+      const {width,height,...placement}=box;
+      page.drawPage(image,{...placement,xScale:width/entry.width,yScale:height/entry.height});
+    }
+  }
+  async function saveReachable(PDFLib,doc){
+    await doc.flush();
+    const {PDFRef,PDFDict,PDFArray,PDFStream}=PDFLib,objects=new Set(),liveRefs=new Set();
+    const pending=Object.values(doc.context.trailerInfo);
+    while(pending.length){
+      const obj=pending.pop();
+      if(!obj||objects.has(obj))continue;
+      objects.add(obj);
+      if(obj instanceof PDFRef){liveRefs.add(obj);pending.push(doc.context.lookup(obj));}
+      else if(obj instanceof PDFDict)for(const [,value] of obj.entries())pending.push(value);
+      else if(obj instanceof PDFArray)for(let i=0;i<obj.size();i++)pending.push(obj.get(i));
+      else if(obj instanceof PDFStream)pending.push(obj.dict);
+    }
+    for(const [ref] of doc.context.enumerateIndirectObjects())if(!liveRefs.has(ref))doc.context.delete(ref);
+    return doc.save({updateFieldAppearances:false});
+  }
   async function arrange(PDFLib, inputs, perPage=2, options={}) {
     const {PDFDocument}=PDFLib;
     const out=await PDFDocument.create();
@@ -95,37 +215,19 @@
           if (seen.has(key)&&!input.duplicateChecked) { rejected.push({file:input.name,reason:'完全相同的文件，本次不重复排入'}); continue; }
           seen.add(key);
         }
-        if (/\.pdf$/i.test(formatName)) {
-          const doc=await PDFDocument.load(bytes);
-          if(doc.getPageCount()>MAX_SOURCE_PAGES) throw inputError('单文件超过'+MAX_SOURCE_PAGES+'页，请拆分后重试');
-          if(doc.getPages().some(p=>p.getRotation().angle%360!==0)) throw inputError('含旋转页，原型暂不支持，请先转正');
-          if(doc.getPages().some(p=>!p.node.Contents())) throw inputError('含无内容的空白页，本文件未排入；请删除空白页后重试');
-          const embeds=await out.embedPdf(doc,doc.getPageIndices());
-          embeds.forEach((image,i)=>entries.push({file:input.name,sourcePage:i+1,image,width:image.width,height:image.height,kind:'pdf'}));
-        } else if (/\.(png|jpe?g)$/i.test(formatName)) {
-          const image=/\.png$/i.test(formatName)?await out.embedPng(bytes):await out.embedJpg(bytes);
-          entries.push({file:input.name,sourcePage:1,image,width:image.width,height:image.height,kind:'image'});
-        } else throw inputError('格式不支持，请选择PDF、PNG或JPG文件');
-      } catch(e) { rejected.push({file:input.name,reason: e.userMessage || (/encrypted/i.test(String(e))?'加密PDF暂不支持，请使用可直接打开的非加密文件':'无法读取文件内容，请确认原文件能正常打开；若仍失败，请重新导出为PDF、PNG或JPG')}); }
+        const pages=await readSource(PDFLib,input,bytes,formatName);
+        for(const page of pages)entries.push({...page,file:input.name,inputId:input.id});
+      } catch(e) { rejected.push({file:input.name,inputId:input.id,reason: e.userMessage || (/encrypted/i.test(String(e))?'加密PDF暂不支持，请使用可直接打开的非加密文件':'无法读取文件内容，请确认原文件能正常打开；若仍失败，请重新导出为PDF、PNG或JPG')}); }
     }
-    if(entries.length>MAX_SOURCE_PAGES) throw new Error('本次累计超过'+MAX_SOURCE_PAGES+'页，请分批处理');
+    const removed=options.removedInputIds;
+    if(entries.filter(entry=>!removed?.has(entry.inputId)).length>MAX_SOURCE_PAGES)throw new Error('本次累计超过'+MAX_SOURCE_PAGES+'页，请分批处理');
+    if(removed?.size)for(let i=rejected.length-1;i>=0;i--)if(removed.has(rejected[i].inputId))rejected.splice(i,1);
     if(!entries.length) return {bytes:null,manifest:[],rejected};
     const validIds=ids=>Array.isArray(ids)&&ids.length<=entries.length&&new Set(ids).size===ids.length&&!ids.some(id=>!Number.isInteger(id)||id<1||id>entries.length);
     if(options.order!==undefined&&!validIds(options.order))throw new Error('页顺序无效，请重新生成');
     const order=options.order===undefined?entries.map((_,i)=>i+1):[...options.order];
     if(options.appendRemaining){const included=new Set(order);for(let id=options.appendRemaining===true?1:options.appendRemaining;id<=entries.length;id++)if(!included.has(id))order.push(id);}
     if(!order.length)return {bytes:null,manifest:[],rejected};
-    // Render the same embedded source pages in the editor; original PDF crop boxes
-    // cannot make the canvas and exported PDF use different content coordinates.
-    let previewBytes;
-    if(options.includePreview){
-      for(const e of entries){
-        const p=out.addPage([e.width,e.height]),box={x:0,y:0,width:e.width,height:e.height};
-        if(e.kind==='pdf')p.drawPage(e.image,box);else p.drawImage(e.image,box);
-      }
-      previewBytes=await out.save();
-      while(out.getPageCount())out.removePage(0);
-    }
     let segments=options.segments;
     if(options.appendRemaining&&segments?.length){
       const active=[];
@@ -141,6 +243,7 @@
     if(!validIds(layerOrder))throw new Error('层次顺序无效，请重新生成');
     if(options.appendRemaining){const included=new Set(layerOrder);for(let id=1;id<=entries.length;id++)if(!included.has(id))layerOrder.push(id);}
     if(layerOrder.length!==entries.length)throw new Error('层次顺序无效，请重新生成');
+    const exportImages=await embedSelected(PDFLib,out,entries,order);
     const layerRank=new Map(layerOrder.map((id,i)=>[id,i])),sheetRows=new Map();
     const numberFont=pageNumberMode==='off'?null:await out.embedFont(PDFLib.StandardFonts.Helvetica);
     for(let i=0;i<order.length;i++) {
@@ -149,20 +252,32 @@
       const {W,H,content:b,offset}=geometry(placement.perPage,slot,e.width,e.height,axes,{orientation:placement.orientation,offset:options.offsets?.[sequence],clampOffset:options.clampOffsets!==false});
       if(!sheetRows.has(placement.outputPage))sheetRows.set(placement.outputPage,{W,H,rows:[]});
       sheetRows.get(placement.outputPage).rows.push({sequence,e,b,angle});
-      manifest.push({sequence,position:i+1,file:e.file,sourcePage:e.sourcePage,...placement,layer:layerRank.get(sequence)+1,zoomPercent,zoomXPercent:axes.x,zoomYPercent:axes.y,rotationDegrees:angle,offset,width:e.width,height:e.height});
+      manifest.push({sequence,position:i+1,file:e.file,inputId:e.inputId,sourcePage:e.sourcePage,...placement,layer:layerRank.get(sequence)+1,zoomPercent,zoomXPercent:axes.x,zoomYPercent:axes.y,rotationDegrees:angle,offset,width:e.width,height:e.height});
     }
     for(const sheet of sheetRows.values()){
       const page=out.addPage([sheet.W,sheet.H]);
       for(const {sequence,e,b,angle} of sheet.rows.sort((a,b)=>layerRank.get(a.sequence)-layerRank.get(b.sequence))){
         const rotated=angle?{...imagePlacement(b,angle),width:b.width,height:b.height,rotate:PDFLib.degrees(-angle)}:b;
-        if(e.kind==='pdf')page.drawPage(e.image,rotated);else page.drawImage(e.image,rotated);
+        drawSource(page,e,exportImages.get(sequence),rotated);
         if(numberFont){
           const label=String(e.sourcePage),size=pageNumberSize(b,pageNumberMode);
           const point=pageNumberPlacement(b,angle,pageNumberMode,size,numberFont.widthOfTextAtSize(label,size));
           page.drawText(label,{x:point.x,y:point.y,size,font:numberFont,color:PDFLib.rgb(.16,.16,.16),rotate:PDFLib.degrees(point.rotate)});
         }
       }
-    }    return {bytes:await out.save(),manifest,rejected,previewBytes};
+    }
+    const bytes=await saveReachable(PDFLib,out);
+    let previewBytes;
+    if(options.includePreview){
+      const preview=await PDFDocument.create(),ids=entries.map((_,i)=>i+1);
+      const images=await embedSelected(PDFLib,preview,entries,ids);
+      entries.forEach((entry,i)=>{
+        const {width,height}=entry;
+        drawSource(preview.addPage([width,height]),entry,images.get(i+1),{x:0,y:0,width,height});
+      });
+      previewBytes=await saveReachable(PDFLib,preview);
+    }
+    return {bytes,manifest,rejected,previewBytes};
   }
   root.InvoicePrototype={arrange,geometry,paperLayout,normalizeSegments,pagePlan,pageNumberSize,pageNumberPlacement,MAX_SOURCE_PAGES,MAX_OUTPUT_SHEETS};
   if(typeof module!=='undefined')module.exports=root.InvoicePrototype;

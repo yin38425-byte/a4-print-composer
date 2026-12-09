@@ -11,7 +11,13 @@ html=html.replaceAll('文件在当前浏览器处理','文件仅在本机处理'
 html=html.replace(/async function loadFiles\(files\)\{[^\r\n]+/,'');
 html=html.replace("inputs.length?inputs.length+' 个文件':'尚未选择'","'已添加 '+inputs.length+' 个文件'");
 html=html.replace('function show(){clearOutput();','function show(keepOutput=false){if(!keepOutput)clearOutput();');
-html=html.replace('inputs.splice(i,1);show();','const keep=!!preparedForAdjustment&&i>=preparedInputCount;inputs.splice(i,1);show(keep);');
+html=html.replace('inputs.splice(i,1);show();','void removeInputFile(f);');
+html=html.replace("$('#list').replaceChildren();inputs.forEach", "$('#list').replaceChildren();const active=visibleInputs();active.forEach");
+html=html.replace("'已添加 '+inputs.length+' 个文件'","'已添加 '+active.length+' 个文件'")
+ .replace("$('#clear').hidden=!inputs.length;$('#choose-label').textContent=inputs.length", "$('#clear').hidden=!active.length;$('#choose-label').textContent=active.length")
+ .replace("status(inputs.length?'已选择 '+inputs.length", "status(active.length?'已选择 '+active.length")
+ .replace("$('#build').disabled=value||!inputs.length", "$('#build').disabled=value||!visibleInputs().length");
+html=html.replace('if(busy)return;inputs=[];show();','if(!busy)void removeInputFiles(visibleInputs());');
 html=html.replace('<div class="sample-line">','<div id="duplicate-choice" class="duplicate-choice" hidden><p id="duplicate-message" role="status"></p><div><button id="duplicate-skip" type="button">跳过重复文件</button><button id="duplicate-keep" type="button">仍然添加</button></div></div><div class="sample-line">');
 html=html.replace('<div class="spec"><span>内容缩放</span><strong>等比例适配</strong></div>','').replace('<div class="spec"><span>排入顺序</span><strong>文件顺序 → 原始页码</strong></div>','');
 html=html.replace('<p class="hint">完全相同的文件会跳过，不覆盖原文件。</p>','');
@@ -121,8 +127,8 @@ async function prepareMixed(files,{quiet=false}={}){
  async function convert({f,ext,i}){
   try{
    const converted=await convertedOfficeFile(f,ext);
-   out[i]={name:f.name,formatName:'converted.pdf',bytes:converted.bytes,skippedTrailingBlankPages:converted.skipped,duplicateChecked:f.duplicateChecked};
-  }catch(e){out[i]={name:f.name,retryInput:f,error:'未排入：'+e.message};}
+   out[i]={id:f.id,name:f.name,formatName:'converted.pdf',bytes:converted.bytes,skippedTrailingBlankPages:converted.skipped,duplicateChecked:f.duplicateChecked};
+  }catch(e){out[i]={id:f.id,name:f.name,retryInput:f,error:'未排入：'+e.message};}
   finally{completed++;report();}
  }
  if(total)report();

@@ -16,7 +16,7 @@ const [url,out]=process.argv.slice(2);fs.mkdirSync(out,{recursive:true});
  await shrink(1);await shrink(9);
  await page.locator('.source-clip[data-source-id="1"]').focus();await page.keyboard.press('Alt+ArrowRight');await idle();
  const before=await page.evaluate(()=>({state:editorState(),rows:adjustmentRows}));
- await page.locator('#segments-toggle').click();assert.equal(await page.locator('.segment-rule').count(),1);await page.locator('.segment-from').fill('3');await page.locator('.segment-count').click();await page.locator('#build').click();await idle();
+ await page.locator('#segments-toggle').click();assert.equal(await page.locator('.segment-rule').count(),0);await page.locator('#segment-add').click();await page.locator('.segment-from').fill('3');await page.locator('.segment-count').click();await page.locator('#build').click();await idle();
  let state=await page.evaluate(()=>({state:editorState(),rows:adjustmentRows}));assert.deepEqual(state.rows.slice(0,8),before.rows.slice(0,8));assert.deepEqual(state.state.order,before.state.order);assert.deepEqual(state.state.scales['1'],before.state.scales['1']);assert(!state.state.scales['9']);assert.equal(state.rows.at(-1).outputPage,4);
  await page.locator('#direct-undo').click();await idle();state=await page.evaluate(()=>({state:editorState(),rows:adjustmentRows}));assert.deepEqual(state.state,before.state);assert.deepEqual(state.rows,before.rows);
  await page.locator('#segment-add').click();await page.locator('.segment-from').fill('3');await page.locator('.segment-count').click();await page.locator('#build').click();await idle();

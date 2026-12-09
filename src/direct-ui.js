@@ -2,23 +2,40 @@ let preparedForAdjustment=null,adjustmentRows=[],sourceRows=[],draftScales={},dr
 let draftSegments=[];
 let redoHistory=[];
 let appliedLayout=null,appliedOrientation=null,appliedPageNumberMode=null,preparedInputCount=0;
+let draftRemovedFiles=new Set();
+let downloadPending=false;
 function scaleValue(map,sequence){return map[sequence]??100;}
 function scaleAxes(value){return typeof value==='number'?{x:value,y:value}:value;}
 function defaultScale(value){const s=scaleAxes(value);return s.x===100&&s.y===100;}
 function scaleText(value){const s=scaleAxes(value),format=n=>Number(n.toFixed(1));return s.x===s.y?format(s.x)+'%':'宽 '+format(s.x)+'% · 高 '+format(s.y)+'%';}
-function editorState(){return {scales:structuredClone(Object.fromEntries(Object.entries(draftScales).filter(([,v])=>!defaultScale(v)))),offsets:structuredClone(Object.fromEntries(Object.entries(draftOffsets).filter(([,p])=>p.x||p.y))),angles:structuredClone(Object.fromEntries(Object.entries(draftAngles).filter(([,v])=>v))),order:[...draftOrder],layers:[...draftLayerOrder],segments:structuredClone(draftSegments)};}
-function restoreEditorState(s){draftScales=structuredClone(s.scales);draftOffsets=structuredClone(s.offsets);draftAngles=structuredClone(s.angles||{});draftOrder=[...s.order];draftLayerOrder=[...(s.layers||s.order)];draftSegments=structuredClone(s.segments||[]);if(typeof renderSegmentForm==='function')renderSegmentForm();}
+function editorSettings(){return {layout:Number($('#layout').value),orientation:$('#orientation').value,pageNumbers:$('#page-number-mode').value};}
+function editorState(){return {scales:structuredClone(Object.fromEntries(Object.entries(draftScales).filter(([,v])=>!defaultScale(v)))),offsets:structuredClone(Object.fromEntries(Object.entries(draftOffsets).filter(([,p])=>p.x||p.y))),angles:structuredClone(Object.fromEntries(Object.entries(draftAngles).filter(([,v])=>v))),order:[...draftOrder],layers:[...draftLayerOrder],segments:structuredClone(draftSegments),removedFiles:[...draftRemovedFiles],settings:editorSettings()};}
+function restoreEditorState(s){
+  draftScales=structuredClone(s.scales);draftOffsets=structuredClone(s.offsets);draftAngles=structuredClone(s.angles||{});
+  draftOrder=[...s.order];draftLayerOrder=[...(s.layers||s.order)];draftSegments=structuredClone(s.segments||[]);
+  const removed=s.removedFiles||[],filesChanged=JSON.stringify([...draftRemovedFiles])!==JSON.stringify(removed);
+  draftRemovedFiles=new Set(removed);
+  if(s.settings){
+    for(const [id,value] of [['layout',s.settings.layout],['orientation',s.settings.orientation],['page-number-mode',s.settings.pageNumbers]]){
+      const field=$('#'+id);
+      if(String(field.value)!==String(value)){field.value=String(value);field.dispatchEvent?.(new Event('change'));}
+    }
+  }
+  if(typeof renderSegmentForm==='function')renderSegmentForm();
+  if(filesChanged&&typeof show==='function')show(true);
+}
 function rowGeometry(row,pct=scaleValue(draftScales,row.sequence),offset=draftOffsets[row.sequence]){
   return InvoicePrototype.geometry(row.perPage||Number($('#layout').value),row.slot-1,row.width,row.height,pct,{orientation:row.orientation||$('#orientation').value,offset,clampOffset:false});
 }
 function changedState(a,b){return JSON.stringify(a)!==JSON.stringify(b);}
 function resetAdjustment(){
   preparedForAdjustment=null;adjustmentRows=[];sourceRows=[];draftScales={};draftOffsets={};draftAngles={};draftOrder=[];draftLayerOrder=[];appliedState=null;selectedSource=null;dragState=null;undoHistory=[];
-  redoHistory=[];appliedLayout=null;appliedOrientation=null;appliedPageNumberMode=null;preparedInputCount=0;disposeDirectPreview();$('#adjustment').hidden=true;
+  redoHistory=[];draftRemovedFiles=new Set();downloadPending=false;appliedLayout=null;appliedOrientation=null;appliedPageNumberMode=null;preparedInputCount=0;disposeDirectPreview();$('#adjustment').hidden=true;
 }
 function adjustmentPending(){return !!appliedState&&changedState(editorState(),appliedState);}
 function fileListPending(){return !!preparedForAdjustment&&preparedInputCount!==inputs.length;}
-function layoutSettingsPending(){return !!preparedForAdjustment&&(fileListPending()||appliedLayout!==Number($('#layout').value)||appliedOrientation!==$('#orientation').value||appliedPageNumberMode!==$('#page-number-mode').value);}
+function layoutSettingsPending(){return !!preparedForAdjustment&&(fileListPending()||appliedLayout!==Number($('#layout').value)||appliedOrientation!==$('#orientation').value||appliedPageNumberMode!==$('#page-number-mode').value||(typeof segmentFormDirty!=='undefined'&&segmentFormDirty));}
+function activeSourceRows(){return sourceRows.filter(row=>!draftRemovedFiles.has(row.inputId));}
 function sourceAdjusted(id){const p=draftOffsets[id];return !defaultScale(scaleValue(draftScales,id))||!!(p&&(p.x||p.y))||!!draftAngles[id];}
 function syncAdjustmentControls(){
   if(typeof syncSegmentControls==='function')syncSegmentControls();
@@ -31,7 +48,8 @@ function syncAdjustmentControls(){
   $('#direct-redo').disabled=busy||settingsPending||!!dragState||!redoHistory.length;
   $('#direct-reset').disabled=busy||settingsPending||!!dragState||!row||!sourceAdjusted(selectedSource);
   $('#rotation-reset').disabled=busy||settingsPending||!!dragState||!row||!draftAngles[selectedSource];
-  $('#direct-reset-all').disabled=busy||settingsPending||!!dragState||!(adjustmentRows.some(r=>sourceAdjusted(r.sequence))||draftOrder.length!==sourceRows.length||draftOrder.some((id,i)=>id!==sourceRows[i].sequence)||draftLayerOrder.some((id,i)=>id!==sourceRows[i].sequence));
+  const activeRows=activeSourceRows();
+  $('#direct-reset-all').disabled=busy||settingsPending||!!dragState||!(adjustmentRows.some(r=>sourceAdjusted(r.sequence))||draftOrder.length!==activeRows.length||draftOrder.some((id,i)=>id!==activeRows[i].sequence)||draftLayerOrder.some((id,i)=>id!==sourceRows[i].sequence));
   $('#direct-selected').textContent=row?row.file+' · 原第 '+row.sourcePage+' 页 · '+scaleText(scaleValue(draftScales,selectedSource))+' · '+(draftAngles[selectedSource]||0)+'°':'点击纸张上的内容';
   $('#direct-note').textContent=dragState?(dragState.kind==='resize'?'横拖改宽，竖拖改高；按住 Shift 保持当前比例，按 Esc 取消。':'拖动页面主体至目标页中央，松手交换；按住 Alt 只移动；按 Esc 取消。'):busy?'正在更新打印稿…':pending?'更新未完成，请点击“重试更新”。':'拖角自由调整宽高，对角固定；按住 Shift 等比例。拖页面可移动，拖到目标页中央后松手交换。';
   $('#direct-retry').hidden=!pending||busy||!!dragState;
@@ -39,7 +57,7 @@ function syncAdjustmentControls(){
 }
 function selectDirectSource(sequence){if(busy||dragState)return;selectedSource=sequence;syncAdjustmentControls();}
 function effectiveSegments(count,rules=draftSegments){
-  if(count===sourceRows.length)return rules;
+  if(count===sourceRows.length&&!draftRemovedFiles.size)return rules;
   const active=[];
   for(const rule of rules){
     const plan=InvoicePrototype.pagePlan(count,Number($('#layout').value),active,$('#orientation').value);
@@ -94,6 +112,19 @@ function applyOrder(){
   adjustmentRows=draftOrder.map((id,i)=>({...byId.get(id),position:i+1,...plan[i]}));
   rebuildDirectPapers(adjustmentRows);
 }
+function removeInputFile(file){return removeInputFiles([file]);}
+async function removeInputFiles(files){
+  if(busy||dragState||!files.length)return;
+  if(!preparedForAdjustment){inputs=inputs.filter(file=>!files.includes(file));show();return;}
+  const before=editorState(),committed=new Set(inputs.slice(0,preparedInputCount));
+  for(const file of files)if(committed.has(file))draftRemovedFiles.add(file.id);
+  inputs=inputs.filter(file=>committed.has(file)||!files.includes(file));
+  const retained=new Set(activeSourceRows().map(row=>row.sequence));
+  draftOrder=draftOrder.filter(id=>retained.has(id));
+  if(!retained.has(selectedSource))selectedSource=null;
+  show(true);applyOrder();
+  return commitEditorChange(before);
+}
 async function deleteDirectSource(sequence){
   if(busy||dragState||layoutSettingsPending())return;
   const index=draftOrder.indexOf(sequence);if(index<0)return;
@@ -118,7 +149,16 @@ $('#direct-undo').onclick=()=>{if(busy||dragState||!undoHistory.length)return;re
 $('#direct-redo').onclick=()=>{if(busy||dragState||!redoHistory.length)return;undoHistory.push(editorState());restoreEditorState(redoHistory.pop());applyOrder();return generatePrint(true);};
 $('#direct-reset').onclick=()=>{if(busy||dragState||selectedSource===null)return;const before=editorState();delete draftScales[selectedSource];delete draftOffsets[selectedSource];delete draftAngles[selectedSource];return commitEditorChange(before);};
 $('#rotation-reset').onclick=()=>{if(busy||dragState||selectedSource===null)return;const before=editorState();delete draftAngles[selectedSource];return commitEditorChange(before);};
-$('#direct-reset-all').onclick=()=>{if(busy||dragState)return;const before=editorState();draftScales={};draftOffsets={};draftAngles={};draftOrder=sourceRows.map(r=>r.sequence);draftLayerOrder=[...draftOrder];applyOrder();return commitEditorChange(before);};
+$('#direct-reset-all').onclick=()=>{if(busy||dragState)return;const before=editorState();draftScales={};draftOffsets={};draftAngles={};draftOrder=activeSourceRows().map(r=>r.sequence);draftLayerOrder=sourceRows.map(r=>r.sequence);applyOrder();return commitEditorChange(before);};
+if(typeof window!=='undefined')window.addEventListener('keydown',event=>{
+  if(event.defaultPrevented||event.isComposing||event.altKey||(!event.ctrlKey&&!event.metaKey)||event.target?.closest?.('input,textarea,select,[contenteditable]'))return;
+  const key=event.key.toLowerCase(),button=key==='z'?(event.shiftKey?'#direct-redo':'#direct-undo'):key==='y'?'#direct-redo':null;
+  if(button&&!$(button).disabled){event.preventDefault();$(button).click();}
+});
+if(typeof window!=='undefined')window.addEventListener('beforeunload',event=>{
+  if(!preparedForAdjustment||(!downloadPending&&!adjustmentPending()&&!layoutSettingsPending()))return;
+  event.preventDefault();event.returnValue='';
+});
 $('#direct-retry').onclick=()=>generatePrint(true);
 $('#build').onclick=()=>generatePrint(!!preparedForAdjustment);
 const onLayoutChange=$('#layout').onchange;
@@ -141,14 +181,18 @@ function renderPrintDownloads(r,prepared){
   const blankPagesSkipped=prepared.filter(x=>x.skippedTrailingBlankPages).map(x=>({file:x.name,pages:x.skippedTrailingBlankPages}));
   const json=URL.createObjectURL(new Blob([JSON.stringify({paper:'A4',orientation:$('#orientation').value,perPage:Number($('#layout').value),pageNumberMode:$('#page-number-mode').value,segments:draftSegments,files:r.manifest,skipped:r.rejected,blankPagesSkipped},null,2)],{type:'application/json'}));urls.push(json);
   for(const [url,name,label,style]of [[pdf,'文档拼版_'+pages+'页.pdf','下载','primary'],[json,'文档拼版_处理清单.json','下载处理清单','secondary-link']]){
-    const a=document.createElement('a');a.href=url;a.download=name;a.textContent=label;a.className=style;$('#downloads').append(a);
+    const a=document.createElement('a');a.href=url;a.download=name;a.textContent=label;a.className=style;
+    if(style==='primary')a.onclick=()=>{downloadPending=false;};
+    $('#downloads').append(a);
   }
+  downloadPending=true;
   renderManifest(r.manifest);return pages;
 }
 async function generatePrint(adjusting,retryFailed=false){
   if(busy||dragState||(!adjusting&&!inputs.length)||(adjusting&&!preparedForAdjustment))return;
   const appending=adjusting&&fileListPending();
-  const retryInputs=adjusting&&retryFailed?preparedForAdjustment.flatMap(file=>file.retryInput?[file.retryInput]:[]):[];
+  const retryInputs=adjusting&&retryFailed?preparedForAdjustment.flatMap(file=>file.retryInput&&!draftRemovedFiles.has(file.id)?[file.retryInput]:[]):[];
+  const retrying=new Set(retryInputs.map(file=>file.id));
   const adding=appending||retryInputs.length>0;
   const fitAfterGeneration=!adjusting||layoutSettingsPending();
   if(!adjusting)clearOutput();setBusy(true);status(adjusting?'正在更新打印稿…':'正在本地排版…');
@@ -156,7 +200,7 @@ async function generatePrint(adjusting,retryFailed=false){
   try{
     // Previously accepted sources keep their indices, including deleted sources in undo history.
     const prepared=adding?[
-      ...preparedForAdjustment.filter(file=>!retryFailed||!file.retryInput),
+      ...preparedForAdjustment.filter(file=>!file.retryInput||!retrying.has(file.id)),
       ...await prepareMixed([...retryInputs,...inputs.slice(preparedInputCount)])
     ]:
       adjusting?preparedForAdjustment:await prepareMixed(inputs);
@@ -165,7 +209,8 @@ async function generatePrint(adjusting,retryFailed=false){
       urls.forEach(URL.revokeObjectURL);urls=[];$('#downloads').replaceChildren();$('#issues').replaceChildren();$('#manifest').replaceChildren();
       adjustmentRows=[];rebuildDirectPapers([]);appliedState=editorState();
       appliedLayout=Number($('#layout').value);appliedOrientation=$('#orientation').value;appliedPageNumberMode=$('#page-number-mode').value;
-      if(adding){preparedForAdjustment=prepared;preparedInputCount=inputs.length;uploadIssues(prepared.filter(file=>file.error).map(file=>({file:file.name,reason:file.error})));}
+      if(adding){preparedForAdjustment=prepared;preparedInputCount=inputs.length;}
+      uploadIssues(prepared.filter(file=>file.error&&!draftRemovedFiles.has(file.id)).map(file=>({file:file.name,reason:file.error})));
       status('已完成','success');return;
     }
     const r=await InvoicePrototype.arrange(PDFLib,prepared,Number($('#layout').value),{
@@ -174,7 +219,7 @@ async function generatePrint(adjusting,retryFailed=false){
       segments:adding?draftSegments:adjusting?effectiveSegments(draftOrder.length):draftSegments,
       orientation:$('#orientation').value,layerOrder:adjusting?draftLayerOrder:undefined,
       includePreview:!adjusting||adding,appendRemaining:adding?sourceRows.length+1:false,clampOffsets:false,
-      pageNumberMode:$('#page-number-mode').value
+      pageNumberMode:$('#page-number-mode').value,removedInputIds:draftRemovedFiles
     });
     if(!r.bytes){
       r.rejected.forEach(x=>{const li=document.createElement('li');li.textContent=x.file+'：'+x.reason;$('#issues').append(li);});
@@ -196,7 +241,7 @@ async function generatePrint(adjusting,retryFailed=false){
       draftLayerOrder=r.manifest.map(row=>row.sequence);
       await renderDirectPreview(r.previewBytes,r.manifest);
     }
-    renderPrintDownloads(r,prepared);
+    renderPrintDownloads(r,prepared.filter(file=>!draftRemovedFiles.has(file.id)));
     preparedForAdjustment=prepared;preparedInputCount=inputs.length;
     adjustmentRows=r.manifest;draftOrder=r.manifest.map(row=>row.sequence);
     if(!adjusting)sourceRows=[...r.manifest];

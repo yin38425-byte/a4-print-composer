@@ -1,8 +1,11 @@
 const segmentCounts=[2,4,6,8];
 const segmentDirections={portrait:'纵向',landscape:'横向'};
+let segmentFormDirty=false;
 function markSegmentPending(){
   $('#segment-message').textContent='';
-  if(preparedForAdjustment)$('#build span').textContent='更新打印稿';
+  try{segmentFormDirty=JSON.stringify(readSegmentForm())!==JSON.stringify(draftSegments);}
+  catch{segmentFormDirty=true;}
+  if(preparedForAdjustment)syncAdjustmentControls();
 }
 function appendSegmentRule(rule){
   const row=document.createElement('div');row.className='segment-rule';
@@ -45,6 +48,7 @@ function syncSegmentBadge(){
 function renderSegmentForm(){
   $('#segment-rules').replaceChildren();
   draftSegments.forEach(appendSegmentRule);
+  segmentFormDirty=false;
   $('#segment-message').textContent='';
   syncSegmentBadge();syncSegmentControls();
 }
@@ -63,8 +67,6 @@ $('#segments-toggle').onclick=()=>{
   const open=$('#segments-panel').hidden;
   $('#segments-panel').hidden=!open;
   $('#segments-toggle').setAttribute('aria-expanded',String(open));
-  if(open&&!$('#segment-rules').children.length&&!draftSegments.length)
-    appendSegmentRule({fromSheet:2,perPage:Number($('#layout').value),orientation:$('#orientation').value});
 };
 $('#segment-add').onclick=()=>{
   const used=[...document.querySelectorAll('.segment-from')].map(el=>Number(el.value));
@@ -82,7 +84,7 @@ async function generateWithSegmentForm(){
   if(preparedForAdjustment){
     const settingsChanged=JSON.stringify(next)!==JSON.stringify(draftSegments)||layoutSettingsPending();
     if(!settingsChanged){
-      const retry=preparedForAdjustment.some(file=>file.retryInput);
+      const retry=preparedForAdjustment.some(file=>file.retryInput&&!draftRemovedFiles.has(file.id));
       if(retry||adjustmentPending())await generatePrint(true,retry);
       return;
     }
@@ -90,6 +92,7 @@ async function generateWithSegmentForm(){
     try{plan=InvoicePrototype.pagePlan(draftOrder.length,Number($('#layout').value),effectiveSegments(draftOrder.length,next),$('#orientation').value);}
     catch(e){$('#segment-message').textContent=e.message;return;}
     const before=editorState();
+    before.settings={layout:appliedLayout,orientation:appliedOrientation,pageNumbers:appliedPageNumberMode};
     const changed=plan.findIndex((placement,i)=>['outputPage','slot','perPage','orientation'].some(key=>placement[key]!==adjustmentRows[i][key]));
     if(changed>=0)for(const id of draftOrder.slice(changed)){delete draftScales[id];delete draftOffsets[id];delete draftAngles[id];}
     draftSegments=next;applyOrder();renderSegmentForm();
