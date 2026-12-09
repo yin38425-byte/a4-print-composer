@@ -6,7 +6,7 @@ using System.Linq;
 using System.Diagnostics;
 
 // Runs in a dedicated STA worker. Only task-owned temporary inputs are opened.
-public static class OfficeConvert {
+public static partial class OfficeConvert {
     const int MaxPages=300;
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint processId);
     [STAThread]
@@ -36,18 +36,7 @@ public static class OfficeConvert {
                 app.DisplayAlerts=1; // ppAlertsNone; PowerPoint does not allow Application.Visible=false.
                 doc=OpenPresentation(app,input); // read-only, no presentation window
                 Timing(clock,"open");
-                if((bool)doc.HasVBProject)throw new Exception("不支持带宏演示文稿，请另存为不含宏的PPTX后重试");
-                if((int)doc.Slides.Count>MaxPages)throw new Exception("演示文稿超过300页，请拆分后再试");
-                // One slide per PDF page, in source order, including hidden slides. No notes/handouts.
-                // Some Office versions ignore PrintHiddenSlides. Change only this read-only, temporary copy.
-                for(int i=1;i<=(int)doc.Slides.Count;i++){
-                    dynamic slide=doc.Slides[i],transition=null;
-                    try {transition=slide.SlideShowTransition;transition.Hidden=0;}
-                    finally {if(transition!=null)Marshal.FinalReleaseComObject(transition);Marshal.FinalReleaseComObject(slide);}
-                }
-                Timing(clock,"inspect");
-                doc.ExportAsFixedFormat(output,2,2,0,1,1,-1,new DispatchWrapper(null),1,"",false,false,true,true,false);
-                Timing(clock,"export");
+                ExportPresentation(doc,output,clock);
             }else if(spreadsheet){
                 app.DisplayAlerts=false;app.EnableEvents=false;app.AskToUpdateLinks=false;
                 doc=app.Workbooks.Open(Filename:input,UpdateLinks:0,ReadOnly:true,Password:password,WriteResPassword:password,
@@ -90,6 +79,19 @@ public static class OfficeConvert {
             }
             Timing(clock,"close");
         }
+    }
+    static void ExportPresentation(dynamic doc,string output,Stopwatch clock){
+        if((bool)doc.HasVBProject)throw new Exception("不支持带宏演示文稿，请另存为不含宏的PPTX后重试");
+        if((int)doc.Slides.Count>MaxPages)throw new Exception("演示文稿超过300页，请拆分后再试");
+        // Preserve hidden slides and source order, without notes or handout formatting.
+        for(int i=1;i<=(int)doc.Slides.Count;i++){
+            dynamic slide=doc.Slides[i],transition=null;
+            try{transition=slide.SlideShowTransition;transition.Hidden=0;}
+            finally{if(transition!=null)Marshal.FinalReleaseComObject((object)transition);Marshal.FinalReleaseComObject((object)slide);}
+        }
+        Timing(clock,"inspect");
+        doc.ExportAsFixedFormat(output,2,2,0,1,1,-1,new DispatchWrapper(null),1,"",false,false,true,true,false);
+        Timing(clock,"export");
     }
     static void Timing(Stopwatch clock,string stage) {
         if(clock!=null)Console.Error.WriteLine("TIMING "+stage+" "+clock.ElapsedMilliseconds+"ms");

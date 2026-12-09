@@ -13,6 +13,8 @@ public static class LocalLayout {
     static TcpListener listener;
     static string root, token, origin;
     static ConversionDiskCache conversionCache;
+    static PowerPointBatchClient powerPointBatch;
+    static DraftStore drafts;
     static volatile bool running=true;
     // Each Office family has its own COM server. Keep conversions within one
     // family serialized while allowing mixed Word/Excel/PowerPoint batches.
@@ -33,6 +35,9 @@ public static class LocalLayout {
             Directory.CreateDirectory(runtime);
             var cachePath=headless&&args.Length>1?Path.GetFullPath(args[1]):Path.Combine(runtime,"ConversionCache");
             conversionCache=new ConversionDiskCache(cachePath,Path.Combine(root,"OfficeConvert.exe"));
+            if(!headless||args.Length>2)drafts=new DraftStore(headless?args[2]:Path.Combine(runtime,"Draft"));
+            var batchExe=Path.Combine(root,"OfficeBatch.exe");
+            if(File.Exists(batchExe))powerPointBatch=new PowerPointBatchClient(slideConversionLock,batchExe);
             token=Guid.NewGuid().ToString("N");
             listener=new TcpListener(IPAddress.Loopback,0); listener.Start(8);
             origin="http://127.0.0.1:"+((IPEndPoint)listener.LocalEndpoint).Port;
@@ -62,7 +67,11 @@ public static class LocalLayout {
             Console.Error.WriteLine(error);
             if(!headless)MessageBox.Show(error,"启动失败",MessageBoxButtons.OK,MessageBoxIcon.Error);
             return 1;
-        } finally {running=false;if(listener!=null)listener.Stop();try{if(statePath!=null && File.ReadAllText(statePath,Encoding.UTF8)==url)File.Delete(statePath);}catch{}}
+        } finally {
+            running=false;if(listener!=null)listener.Stop();
+            if(Monitor.TryEnter(slideConversionLock))try{if(powerPointBatch!=null)powerPointBatch.Close();}finally{Monitor.Exit(slideConversionLock);}
+            try{if(statePath!=null && File.ReadAllText(statePath,Encoding.UTF8)==url)File.Delete(statePath);}catch{}
+        }
         return 0;
     }
     static void OpenBrowser(string url) {
@@ -72,9 +81,12 @@ public static class LocalLayout {
     static void Accept() {
         while(running)try {var client=listener.AcceptTcpClient();ThreadPool.QueueUserWorkItem(_=>Handle(client));}catch{if(!running)return;}
     }
+    static void ReplyHeader(NetworkStream stream,int status,string type,long length) {
+        string headers="HTTP/1.1 "+status+" Result\r\nContent-Type: "+type+"\r\nContent-Length: "+length+"\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self' blob: data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'\r\n\r\n";
+        byte[] h=Encoding.ASCII.GetBytes(headers);stream.Write(h,0,h.Length);
+    }
     static void Reply(NetworkStream stream,int status,string type,byte[] body) {
-        string headers="HTTP/1.1 "+status+" Result\r\nContent-Type: "+type+"\r\nContent-Length: "+body.Length+"\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self' blob: data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'\r\n\r\n";
-        byte[] h=Encoding.ASCII.GetBytes(headers);stream.Write(h,0,h.Length);stream.Write(body,0,body.Length);
+        ReplyHeader(stream,status,type,body.Length);stream.Write(body,0,body.Length);
     }
     static void Fail(NetworkStream s,int code,string message){Reply(s,code,"text/plain; charset=utf-8",Encoding.UTF8.GetBytes(message));}
     static bool SupportedExtension(string ext) {
@@ -126,7 +138,8 @@ public static class LocalLayout {
             string suppliedOrigin;if(fields.TryGetValue("Origin",out suppliedOrigin)&&suppliedOrigin!=origin){Fail(s,403,"来源不匹配");return;}
             if(fields.ContainsKey("Transfer-Encoding")){Fail(s,400,"不支持分块请求");return;}
             if(req[0]=="GET" && req[1]=="/"+token+"/") {
-                string html=File.ReadAllText(Path.Combine(root,"index.html"),Encoding.UTF8).Replace("__SESSION_TOKEN__",token);
+                string html=File.ReadAllText(Path.Combine(root,"index.html"),Encoding.UTF8).Replace("__SESSION_TOKEN__",token)
+                    .Replace("__LOCAL_DRAFT_AVAILABLE__",drafts==null?"0":"1");
                 Reply(s,200,"text/html; charset=utf-8",Encoding.UTF8.GetBytes(html));return;
             }
             if(req[0]=="GET" && req[1]=="/"+token+"/health") {Reply(s,200,"application/json",Encoding.UTF8.GetBytes("{\"local\":true,\"version\":\""+AppVersion+"\"}"));return;}
@@ -145,6 +158,10 @@ public static class LocalLayout {
             }
             string auth;
             if(!fields.TryGetValue("X-Local-Token",out auth)||auth!=token){Fail(s,403,"请求未授权");return;}
+            var draftPath="/"+token+"/draft";
+            if(req[1]==draftPath||req[1].StartsWith(draftPath+"/",StringComparison.Ordinal)){
+                HandleDraft(s,req[0],req[1].Substring(draftPath.Length),fields);return;
+            }
             var cachePrefix="/"+token+"/conversion-cache/";
             if(req[0]=="GET"&&req[1].StartsWith(cachePrefix,StringComparison.Ordinal)){
                 var parts=req[1].Substring(cachePrefix.Length).Split('/');
@@ -179,14 +196,70 @@ public static class LocalLayout {
                     var key=conversionCache.Key(engine,ext,digest);
                     var cached=conversionCache.Read(key);
                     if(cached!=null){Reply(s,200,"application/pdf",cached);return;}
-                    ConvertDocument(input,output,engine,pdf=>{
+                    Action<byte[]> send=pdf=>{
                         if(ClientDisconnected(client))return;
                         conversionCache.Write(key,pdf);
                         Reply(s,200,"application/pdf",pdf);
-                    });
+                    };
+                    string batch;
+                    if(powerPointBatch!=null&&engine=="PowerPoint.Application"&&fields.TryGetValue("X-Layout-Batch",out batch)&&System.Text.RegularExpressions.Regex.IsMatch(batch,@"\A[a-f0-9]{32}\z"))
+                        powerPointBatch.Convert(batch,input,output,send);
+                    else {
+                        if(conversionLock==slideConversionLock&&powerPointBatch!=null)powerPointBatch.Close();
+                        ConvertDocument(input,output,engine,send);
+                    }
                 }finally{Monitor.Exit(conversionLock);}
             }finally{try{Directory.Delete(job,true);}catch{}}
         }catch(Exception e){try{Fail(s,422,e.Message);}catch{}}}}
+    static void HandleDraft(NetworkStream stream,string method,string path,Dictionary<string,string> headers){
+        if(drafts==null){Fail(stream,404,"本机草稿不可用");return;}
+        if(path==""&&method=="GET"){
+            var manifest=drafts.Read();
+            Reply(stream,manifest==null?204:200,"application/json; charset=utf-8",manifest??new byte[0]);return;
+        }
+        if(path==""&&(method=="PUT"||method=="DELETE")){
+            string expected;
+            if(!headers.TryGetValue("X-Layout-Draft-Base",out expected)||!DraftStore.IsRevision(expected)){
+                Fail(stream,400,"草稿版本请求无效");return;
+            }
+            byte[] data=null;
+            if(method=="PUT"){
+                int length=DraftBodyLength(headers,DraftStore.MaxManifestBytes);
+                data=new byte[length];
+                for(int offset=0;offset<length;){
+                    int read=stream.Read(data,offset,length-offset);
+                    if(read==0)throw new IOException("草稿未传完");
+                    offset+=read;
+                }
+            }
+            if(!drafts.Publish(expected,data))Fail(stream,409,"另一窗口已更新草稿");
+            else Reply(stream,204,"text/plain",new byte[0]);
+            return;
+        }
+        const string prefix="/blob/";
+        string digest=path.StartsWith(prefix,StringComparison.Ordinal)?path.Substring(prefix.Length):null;
+        if(!DraftStore.IsDigest(digest)){Fail(stream,404,"草稿资源不存在");return;}
+        if(method=="GET"){
+            using(var blob=drafts.OpenBlob(digest)){
+                if(blob==null){Fail(stream,404,"草稿文件不存在");return;}
+                ReplyHeader(stream,200,"application/octet-stream",blob.Length);blob.CopyTo(stream);
+            }
+        }else if(method=="PUT"){
+            int length=DraftBodyLength(headers,MaxBytes);
+            var stage=drafts.CreateStage();
+            try{
+                if(ReceiveInput(stream,stage,length)!=digest){Fail(stream,422,"草稿文件校验不一致");return;}
+                drafts.PutBlob(digest,stage);
+                Reply(stream,204,"text/plain",new byte[0]);
+            }finally{try{File.Delete(stage);}catch(IOException){}}
+        }else Fail(stream,405,"草稿操作不受支持");
+    }
+    static int DraftBodyLength(Dictionary<string,string> headers,int maximum){
+        string value;int length;
+        if(!headers.TryGetValue("Content-Length",out value)||!int.TryParse(value,out length)||length<=0||length>maximum)
+            throw new IOException("草稿文件大小超出限制");
+        return length;
+    }
     static void ConvertDocument(string input,string output,string engine,Action<byte[]> onReady) {
             var info=new ProcessStartInfo(Path.Combine(root,"OfficeConvert.exe"),"\""+input+"\" \""+output+"\" "+engine) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardError=true,RedirectStandardOutput=true};
             using(var process=Process.Start(info)) {

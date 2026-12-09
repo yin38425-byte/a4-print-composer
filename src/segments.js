@@ -6,6 +6,7 @@ function markSegmentPending(){
   try{segmentFormDirty=JSON.stringify(readSegmentForm())!==JSON.stringify(draftSegments);}
   catch{segmentFormDirty=true;}
   if(preparedForAdjustment)syncAdjustmentControls();
+  else if(typeof queueDraftSave==='function')queueDraftSave();
 }
 function appendSegmentRule(rule){
   const row=document.createElement('div');row.className='segment-rule';

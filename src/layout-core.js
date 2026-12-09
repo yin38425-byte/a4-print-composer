@@ -197,6 +197,15 @@
     for(const [ref] of doc.context.enumerateIndirectObjects())if(!liveRefs.has(ref))doc.context.delete(ref);
     return doc.save({updateFieldAppearances:false});
   }
+  async function saveSourcePreview(PDFLib,entries){
+    const preview=await PDFLib.PDFDocument.create(),ids=entries.map((_,i)=>i+1);
+    const images=await embedSelected(PDFLib,preview,entries,ids);
+    entries.forEach((entry,i)=>{
+      const {width,height}=entry;
+      drawSource(preview.addPage([width,height]),entry,images.get(i+1),{x:0,y:0,width,height});
+    });
+    return saveReachable(PDFLib,preview);
+  }
   async function arrange(PDFLib, inputs, perPage=2, options={}) {
     const {PDFDocument}=PDFLib;
     const out=await PDFDocument.create();
@@ -227,7 +236,7 @@
     if(options.order!==undefined&&!validIds(options.order))throw new Error('页顺序无效，请重新生成');
     const order=options.order===undefined?entries.map((_,i)=>i+1):[...options.order];
     if(options.appendRemaining){const included=new Set(order);for(let id=options.appendRemaining===true?1:options.appendRemaining;id<=entries.length;id++)if(!included.has(id))order.push(id);}
-    if(!order.length)return {bytes:null,manifest:[],rejected};
+    if(!order.length)return {bytes:null,manifest:[],rejected,previewBytes:options.includePreview?await saveSourcePreview(PDFLib,entries):undefined};
     let segments=options.segments;
     if(options.appendRemaining&&segments?.length){
       const active=[];
@@ -267,16 +276,7 @@
       }
     }
     const bytes=await saveReachable(PDFLib,out);
-    let previewBytes;
-    if(options.includePreview){
-      const preview=await PDFDocument.create(),ids=entries.map((_,i)=>i+1);
-      const images=await embedSelected(PDFLib,preview,entries,ids);
-      entries.forEach((entry,i)=>{
-        const {width,height}=entry;
-        drawSource(preview.addPage([width,height]),entry,images.get(i+1),{x:0,y:0,width,height});
-      });
-      previewBytes=await saveReachable(PDFLib,preview);
-    }
+    const previewBytes=options.includePreview?await saveSourcePreview(PDFLib,entries):undefined;
     return {bytes,manifest,rejected,previewBytes};
   }
   root.InvoicePrototype={arrange,geometry,paperLayout,normalizeSegments,pagePlan,pageNumberSize,pageNumberPlacement,MAX_SOURCE_PAGES,MAX_OUTPUT_SHEETS};

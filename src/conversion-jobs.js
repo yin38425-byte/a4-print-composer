@@ -1,4 +1,5 @@
 const officeJobs=new WeakMap(),convertedByDigest=new Map();
+const presentationBatches=new WeakMap();
 const officeQueues={word:[],excel:[],ppt:[]},activeOffice=new Map();
 const conversionCacheLimit=64*1024*1024;
 const queuedCacheLookupLimit=2;
@@ -42,6 +43,8 @@ async function lookupOfficeCache(job){
 async function convertOffice(job){
   const {file,ext,family,controller:{signal}}=job;
   const headers={'X-Local-Token':'__SESSION_TOKEN__','Content-Type':'application/octet-stream'};
+  const batch=presentationBatches.get(file);
+  if(batch)headers['X-Layout-Batch']=batch;
   const response=await fetch('./convert/'+ext,{method:'POST',headers,body:file.bytes,signal});
   if(!response.ok)throw Error(await response.text());
   const bytes=await response.arrayBuffer();
@@ -113,6 +116,11 @@ function cancelInputConversion(file){
   job.state='cancelled';job.controller.abort();job.resolve(job);notifyOfficeJob(file);
 }
 function prefetchMixed(files){
+  const presentations=files.filter(file=>officeType(file).family==='ppt');
+  if(presentations.length>1){
+    const batch=crypto.randomUUID().replace(/-/g,'');
+    for(const file of presentations)presentationBatches.set(file,batch);
+  }
   for(const file of files)startOfficeJob(file);
 }
 function prepareOfficeResult(file,job,readyOnly){

@@ -79,10 +79,11 @@ const file=(name,digest,value)=>({name,bytes:new Uint8Array([value]).buffer,dige
  const sameFamilyPosts=[];
  const secondDigest='b'.repeat(64),hitDigest='c'.repeat(64);
  const cachedBehindCold=context((url,options)=>{
-  if(options.method==='POST')return new Promise(resolve=>sameFamilyPosts.push({value:new Uint8Array(options.body)[0],resolve}));
+  if(options.method==='POST')return new Promise(resolve=>sameFamilyPosts.push({value:new Uint8Array(options.body)[0],batch:options.headers['X-Layout-Batch'],resolve}));
   return url.endsWith(hitDigest)?{status:200,arrayBuffer:async()=>new Uint8Array([53]).buffer}:{status:204};
  });
  const presentations=[file('cold-first.pptx',digest,51),file('cold-second.pptx',secondDigest,52),file('cached-third.pptx',hitDigest,53)];
+ cachedBehindCold.prefetchMixed(presentations);
  const full=cachedBehindCold.prepareMixed(presentations);
  await new Promise(setImmediate);
  assert.deepEqual(sameFamilyPosts.map(r=>r.value),[51],'only the first uncached PPT starts converting');
@@ -92,6 +93,8 @@ const file=(name,digest,value)=>({name,bytes:new Uint8Array([value]).buffer,dige
  answer(sameFamilyPosts[0]);
  await new Promise(setImmediate);
  assert.deepEqual(sameFamilyPosts.map(r=>r.value),[51,52],'cache misses preserve the queue order');
+ assert.match(sameFamilyPosts[0].batch,/^[a-f0-9]{32}$/);
+ assert.equal(sameFamilyPosts[1].batch,sameFamilyPosts[0].batch,'files added together share the same PowerPoint batch ID');
  answer(sameFamilyPosts[1]);
  assert.deepEqual((await full).map(r=>new Uint8Array(r.bytes)[0]),[51,52,53]);
 

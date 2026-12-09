@@ -24,6 +24,8 @@ main{max-width:none;margin:0;padding:0}
 .dropzone label:before{content:"＋";color:var(--red);font:24px/1 var(--latin)}
 .dropzone label svg,.dropzone .formats{display:none}
 .sample-line{margin:14px 0 5px}
+.draft-line{flex-wrap:wrap;justify-content:flex-start;color:var(--muted);font-size:12px}
+.draft-line [role="status"]{flex:1 0 100%;overflow-wrap:anywhere}
 .count{color:var(--ink);font-size:13px;font-weight:700}
 .text-button{color:var(--muted);text-decoration:none;font-size:12px}
 .text-button:hover{color:var(--red)}
