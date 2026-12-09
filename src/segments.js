@@ -76,7 +76,7 @@ $('#segment-add').onclick=()=>{
   $('#segment-rules').lastElementChild.querySelector('input').focus();
   markSegmentPending();
 };
-async function generateWithSegmentForm(){
+async function generateWithSegmentForm({readyOnly=false}={}){
   if(busy||dragState||!inputs.length)return;
   let next;
   try{next=readSegmentForm();}
@@ -85,7 +85,11 @@ async function generateWithSegmentForm(){
     const settingsChanged=JSON.stringify(next)!==JSON.stringify(draftSegments)||layoutSettingsPending();
     if(!settingsChanged){
       const retry=preparedForAdjustment.some(file=>file.retryInput&&!draftRemovedFiles.has(file.id));
-      if(retry||adjustmentPending())await generatePrint(true,retry);
+      if(retry)await generatePrint(true,true,readyOnly);
+      else if(adjustmentPending()){
+        const pending=typeof flushEditExport==='function'?flushEditExport():null;
+        if(pending)await pending;else await generatePrint(true);
+      }
       return;
     }
     let plan;
@@ -97,11 +101,11 @@ async function generateWithSegmentForm(){
     if(changed>=0)for(const id of draftOrder.slice(changed)){delete draftScales[id];delete draftOffsets[id];delete draftAngles[id];}
     draftSegments=next;applyOrder();renderSegmentForm();
     if(changedState(before,editorState())){undoHistory.push(before);redoHistory=[];}
-    await generatePrint(true,true);
+    await generatePrint(true,true,readyOnly);
     return;
   }
   draftSegments=next;renderSegmentForm();
-  await generatePrint(false);
+  await generatePrint(false,false,readyOnly);
 }
 $('#build').onclick=generateWithSegmentForm;
 renderSegmentForm();

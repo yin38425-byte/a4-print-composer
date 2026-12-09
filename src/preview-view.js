@@ -85,13 +85,14 @@ function fitPreviewPage(){
   const percent=Math.max(10,Math.min(100,Math.floor(previewHeightBudget()*paper.W/paper.H/base*100)));
   viewAutoFit=true;$('#view-zoom').value=String(percent);$('#view-zoom-value').value=String(percent);sizePreview();
 }
-window.addEventListener('resize',()=>{if(viewAutoFit&&adjustmentRows.length)fitPreviewPage();else sizePreview();});
+window.addEventListener('resize',()=>{if(viewAutoFit&&adjustmentRows.length)fitPreviewPage();else sizePreview();syncPreviewObserverRoot();});
 function setExpanded(open){
   if(dragState||previewExpanded===open)return;
   const anchor=viewCenterAnchor();
   if(open){previewFocus=document.activeElement;normalZoom=Number($('#view-zoom').value);normalAutoFit=viewAutoFit;}
   else fullscreenZoom=Number($('#view-zoom').value);
   previewExpanded=open;previewArea.classList.toggle('preview-expanded',open);document.body.style.overflow=open?'hidden':'';
+  syncPreviewObserverRoot();
   $('#preview-expand').setAttribute('aria-expanded',String(open));$('#preview-close').hidden=!open;
   for(const el of document.querySelectorAll('.topbar,.intro,.controls'))el.inert=open;
   if(open){previewArea.setAttribute('role','dialog');previewArea.setAttribute('aria-modal','true');$('#preview-close').focus({preventScroll:true});}

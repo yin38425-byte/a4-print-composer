@@ -18,6 +18,8 @@
 @media(max-width:400px){.controls{padding:12px}.segment-rule{font-size:13px;gap:3px}.segment-rule label{gap:2px}.segment-rule input{width:36px}.segment-rule select{width:50px;padding:8px 0}.segment-rule .segment-orientation{width:74px}.segment-rule button{font-size:12px}.view-tools{flex-wrap:wrap}}
 
 .paper-surface{position:absolute;inset:0;overflow:hidden}
+.preview-retry{position:absolute;z-index:1100;background:#ffffffeb;border:1px solid #ddd;color:#7f2020;font-size:12px}
+.preview-retry[hidden]{display:none}
 .layer-menu{position:fixed;z-index:180;min-width:138px;padding:5px;background:#fff;border:1px solid #d5dad7;box-shadow:0 8px 24px #18231f22;display:grid;gap:2px}
 .layer-menu button{border:0;background:transparent;color:var(--ink);font:inherit;font-size:13px;text-align:left;padding:8px 12px;cursor:pointer}
 .layer-menu button:hover:not(:disabled),.layer-menu button:focus-visible{background:var(--soft);outline:none}

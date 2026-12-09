@@ -4,6 +4,7 @@ let redoHistory=[];
 let appliedLayout=null,appliedOrientation=null,appliedPageNumberMode=null,preparedInputCount=0;
 let draftRemovedFiles=new Set();
 let downloadPending=false;
+let latestManifestRows=null;
 function scaleValue(map,sequence){return map[sequence]??100;}
 function scaleAxes(value){return typeof value==='number'?{x:value,y:value}:value;}
 function defaultScale(value){const s=scaleAxes(value);return s.x===100&&s.y===100;}
@@ -29,6 +30,9 @@ function rowGeometry(row,pct=scaleValue(draftScales,row.sequence),offset=draftOf
 }
 function changedState(a,b){return JSON.stringify(a)!==JSON.stringify(b);}
 function resetAdjustment(){
+  if(typeof discardQueuedEdit==='function')discardQueuedEdit();
+  if(typeof stopPrintWorker==='function')stopPrintWorker();
+  latestManifestRows=null;
   preparedForAdjustment=null;adjustmentRows=[];sourceRows=[];draftScales={};draftOffsets={};draftAngles={};draftOrder=[];draftLayerOrder=[];appliedState=null;selectedSource=null;dragState=null;undoHistory=[];
   redoHistory=[];draftRemovedFiles=new Set();downloadPending=false;appliedLayout=null;appliedOrientation=null;appliedPageNumberMode=null;preparedInputCount=0;disposeDirectPreview();$('#adjustment').hidden=true;
 }
@@ -40,10 +44,11 @@ function sourceAdjusted(id){const p=draftOffsets[id];return !defaultScale(scaleV
 function syncAdjustmentControls(){
   if(typeof syncSegmentControls==='function')syncSegmentControls();
   const pending=adjustmentPending(),settingsPending=layoutSettingsPending(),row=adjustmentRows.find(r=>r.sequence===selectedSource);
-  $('#build span').textContent=busy?'正在处理…':settingsPending?'更新打印稿':'生成打印稿';
+  const exporting=typeof editExportPending==='function'&&editExportPending();
+  $('#build span').textContent=busy?'正在处理…':settingsPending?'更新打印稿':exporting?'正在更新打印稿…':'生成打印稿';
   $('#paper-editor').inert=settingsPending;
   $('#downloads').hidden=!$('#downloads').children.length;
-  $('#downloads').style.visibility=busy||pending||settingsPending||!!dragState?'hidden':'';
+  $('#downloads').style.visibility=busy||pending||settingsPending||exporting||!!dragState?'hidden':'';
   $('#direct-undo').disabled=busy||settingsPending||!!dragState||!undoHistory.length;
   $('#direct-redo').disabled=busy||settingsPending||!!dragState||!redoHistory.length;
   $('#direct-reset').disabled=busy||settingsPending||!!dragState||!row||!sourceAdjusted(selectedSource);
@@ -51,9 +56,10 @@ function syncAdjustmentControls(){
   const activeRows=activeSourceRows();
   $('#direct-reset-all').disabled=busy||settingsPending||!!dragState||!(adjustmentRows.some(r=>sourceAdjusted(r.sequence))||draftOrder.length!==activeRows.length||draftOrder.some((id,i)=>id!==activeRows[i].sequence)||draftLayerOrder.some((id,i)=>id!==sourceRows[i].sequence));
   $('#direct-selected').textContent=row?row.file+' · 原第 '+row.sourcePage+' 页 · '+scaleText(scaleValue(draftScales,selectedSource))+' · '+(draftAngles[selectedSource]||0)+'°':'点击纸张上的内容';
-  $('#direct-note').textContent=dragState?(dragState.kind==='resize'?'横拖改宽，竖拖改高；按住 Shift 保持当前比例，按 Esc 取消。':'拖动页面主体至目标页中央，松手交换；按住 Alt 只移动；按 Esc 取消。'):busy?'正在更新打印稿…':pending?'更新未完成，请点击“重试更新”。':'拖角自由调整宽高，对角固定；按住 Shift 等比例。拖页面可移动，拖到目标页中央后松手交换。';
-  $('#direct-retry').hidden=!pending||busy||!!dragState;
+  $('#direct-note').textContent=dragState?(dragState.kind==='resize'?'横拖改宽，竖拖改高；按住 Shift 保持当前比例，按 Esc 取消。':'拖动页面主体至目标页中央，松手交换；按住 Alt 只移动；按 Esc 取消。'):busy||exporting?'正在更新打印稿…':pending?'更新未完成，请点击“重试更新”。':'拖角自由调整宽高，对角固定；按住 Shift 等比例。拖页面可移动，拖到目标页中央后松手交换。';
+  $('#direct-retry').hidden=!pending||busy||exporting||!!dragState;
   editorNodes.forEach((node,sequence)=>paintDirectSource(sequence));
+  if(typeof syncConversionControls==='function')syncConversionControls();
 }
 function selectDirectSource(sequence){if(busy||dragState)return;selectedSource=sequence;syncAdjustmentControls();}
 function effectiveSegments(count,rules=draftSegments){
@@ -89,7 +95,11 @@ function changeLayer(sequence,action){
 function commitEditorChange(before,raise=false){
   if(raise&&selectedSource!==null)raiseSourceToFront(selectedSource);
   if(!changedState(before,editorState())){syncAdjustmentControls();return;}
-  undoHistory.push(before);redoHistory=[];return generatePrint(true);
+  undoHistory.push(before);redoHistory=[];return updateAfterEdit();
+}
+function updateAfterEdit(){
+  if(typeof scheduleEditExport==='function'&&!layoutSettingsPending())return scheduleEditExport();
+  return generatePrint(true);
 }
 function keyboardResize(event,row,sx,sy){
   if(busy||dragState||!['ArrowUp','ArrowRight','ArrowDown','ArrowLeft','+','-'].includes(event.key))return;
@@ -115,6 +125,7 @@ function applyOrder(){
 function removeInputFile(file){return removeInputFiles([file]);}
 async function removeInputFiles(files){
   if(busy||dragState||!files.length)return;
+  if(typeof cancelInputConversion==='function')for(const file of files)cancelInputConversion(file);
   if(!preparedForAdjustment){inputs=inputs.filter(file=>!files.includes(file));show();return;}
   const before=editorState(),committed=new Set(inputs.slice(0,preparedInputCount));
   for(const file of files)if(committed.has(file))draftRemovedFiles.add(file.id);
@@ -145,8 +156,8 @@ function keyboardSwap(event,row){
   event.preventDefault();const i=draftOrder.indexOf(row.sequence),j=i+(['ArrowLeft','ArrowUp'].includes(event.key)?-1:1);
   if(j<0||j>=draftOrder.length)return;const before=editorState();selectedSource=row.sequence;swapSources(row.sequence,draftOrder[j]);commitEditorChange(before);
 }
-$('#direct-undo').onclick=()=>{if(busy||dragState||!undoHistory.length)return;redoHistory.push(editorState());restoreEditorState(undoHistory.pop());applyOrder();return generatePrint(true);};
-$('#direct-redo').onclick=()=>{if(busy||dragState||!redoHistory.length)return;undoHistory.push(editorState());restoreEditorState(redoHistory.pop());applyOrder();return generatePrint(true);};
+$('#direct-undo').onclick=()=>{if(busy||dragState||!undoHistory.length)return;redoHistory.push(editorState());restoreEditorState(undoHistory.pop());applyOrder();return updateAfterEdit();};
+$('#direct-redo').onclick=()=>{if(busy||dragState||!redoHistory.length)return;undoHistory.push(editorState());restoreEditorState(redoHistory.pop());applyOrder();return updateAfterEdit();};
 $('#direct-reset').onclick=()=>{if(busy||dragState||selectedSource===null)return;const before=editorState();delete draftScales[selectedSource];delete draftOffsets[selectedSource];delete draftAngles[selectedSource];return commitEditorChange(before);};
 $('#rotation-reset').onclick=()=>{if(busy||dragState||selectedSource===null)return;const before=editorState();delete draftAngles[selectedSource];return commitEditorChange(before);};
 $('#direct-reset-all').onclick=()=>{if(busy||dragState)return;const before=editorState();draftScales={};draftOffsets={};draftAngles={};draftOrder=activeSourceRows().map(r=>r.sequence);draftLayerOrder=sourceRows.map(r=>r.sequence);applyOrder();return commitEditorChange(before);};
@@ -159,7 +170,7 @@ if(typeof window!=='undefined')window.addEventListener('beforeunload',event=>{
   if(!preparedForAdjustment||(!downloadPending&&!adjustmentPending()&&!layoutSettingsPending()))return;
   event.preventDefault();event.returnValue='';
 });
-$('#direct-retry').onclick=()=>generatePrint(true);
+$('#direct-retry').onclick=()=>updateAfterEdit();
 $('#build').onclick=()=>generatePrint(!!preparedForAdjustment);
 const onLayoutChange=$('#layout').onchange;
 $('#layout').onchange=e=>{
@@ -173,54 +184,68 @@ $('#layout').onchange=e=>{
 $('#orientation').onchange=$('#layout').onchange;
 $('#page-number-mode').onchange=()=>{if(preparedForAdjustment)syncAdjustmentControls();};
 
-function renderPrintDownloads(r,prepared){
+function clearPrintDownloads(){
   urls.forEach(URL.revokeObjectURL);urls=[];$('#downloads').replaceChildren();$('#issues').replaceChildren();$('#manifest').replaceChildren();
+  latestManifestRows=null;
+  $('#manifest-details').hidden=true;
+}
+function renderOpenManifest(){
+  if(latestManifestRows&&$('#manifest-details').open&&!$('#manifest').children.length)renderManifest(latestManifestRows);
+}
+$('#manifest-details').addEventListener?.('toggle',renderOpenManifest);
+function renderPrintDownloads(r,prepared,snapshot){
+  clearPrintDownloads();
   r.rejected.forEach(x=>{const li=document.createElement('li');li.textContent=x.file+'：'+x.reason;$('#issues').append(li);});
   const pages=Math.max(...r.manifest.map(x=>x.outputPage));
   const pdf=URL.createObjectURL(new Blob([r.bytes],{type:'application/pdf'}));urls.push(pdf);
   const blankPagesSkipped=prepared.filter(x=>x.skippedTrailingBlankPages).map(x=>({file:x.name,pages:x.skippedTrailingBlankPages}));
-  const json=URL.createObjectURL(new Blob([JSON.stringify({paper:'A4',orientation:$('#orientation').value,perPage:Number($('#layout').value),pageNumberMode:$('#page-number-mode').value,segments:draftSegments,files:r.manifest,skipped:r.rejected,blankPagesSkipped},null,2)],{type:'application/json'}));urls.push(json);
+  const {layout:perPage,orientation,pageNumbers:pageNumberMode}=snapshot?.settings||editorSettings();
+  const json=URL.createObjectURL(new Blob([JSON.stringify({paper:'A4',orientation,perPage,pageNumberMode,segments:snapshot?.segments||draftSegments,files:r.manifest,skipped:r.rejected,blankPagesSkipped},null,2)],{type:'application/json'}));urls.push(json);
   for(const [url,name,label,style]of [[pdf,'文档拼版_'+pages+'页.pdf','下载','primary'],[json,'文档拼版_处理清单.json','下载处理清单','secondary-link']]){
     const a=document.createElement('a');a.href=url;a.download=name;a.textContent=label;a.className=style;
     if(style==='primary')a.onclick=()=>{downloadPending=false;};
     $('#downloads').append(a);
   }
   downloadPending=true;
-  renderManifest(r.manifest);return pages;
+  latestManifestRows=r.manifest;$('#manifest-details').hidden=false;renderOpenManifest();return pages;
 }
-async function generatePrint(adjusting,retryFailed=false){
+async function generatePrint(adjusting,retryFailed=false,readyOnly=false){
   if(busy||dragState||(!adjusting&&!inputs.length)||(adjusting&&!preparedForAdjustment))return;
   const appending=adjusting&&fileListPending();
-  const retryInputs=adjusting&&retryFailed?preparedForAdjustment.flatMap(file=>file.retryInput&&!draftRemovedFiles.has(file.id)?[file.retryInput]:[]):[];
+  const retryInputs=adjusting&&retryFailed?preparedForAdjustment.flatMap(file=>file.retryInput&&!draftRemovedFiles.has(file.id)&&(!readyOnly||inputTaskState(file.retryInput)==='ready')?[file.retryInput]:[]):[];
   const retrying=new Set(retryInputs.map(file=>file.id));
   const adding=appending||retryInputs.length>0;
   const fitAfterGeneration=!adjusting||layoutSettingsPending();
+  const previous=typeof discardQueuedEdit==='function'?discardQueuedEdit():null;
   if(!adjusting)clearOutput();setBusy(true);status(adjusting?'正在更新打印稿…':'正在本地排版…');
   if(!adjusting)uploadNotice('正在处理文档，请稍候','','progress');
   try{
+    if(previous)await previous;
     // Previously accepted sources keep their indices, including deleted sources in undo history.
     const prepared=adding?[
       ...preparedForAdjustment.filter(file=>!file.retryInput||!retrying.has(file.id)),
-      ...await prepareMixed([...retryInputs,...inputs.slice(preparedInputCount)])
+      ...await prepareMixed([...retryInputs,...inputs.slice(preparedInputCount)],{readyOnly})
     ]:
-      adjusting?preparedForAdjustment:await prepareMixed(inputs);
+      adjusting?preparedForAdjustment:await prepareMixed(inputs,{readyOnly});
     if(!adjusting||adding)uploadNotice('正在生成打印稿，请稍候','','progress');
     if(adjusting&&!draftOrder.length&&(!adding||prepared.every(file=>file.error||preparedForAdjustment.includes(file)))){
-      urls.forEach(URL.revokeObjectURL);urls=[];$('#downloads').replaceChildren();$('#issues').replaceChildren();$('#manifest').replaceChildren();
+      clearPrintDownloads();
       adjustmentRows=[];rebuildDirectPapers([]);appliedState=editorState();
       appliedLayout=Number($('#layout').value);appliedOrientation=$('#orientation').value;appliedPageNumberMode=$('#page-number-mode').value;
       if(adding){preparedForAdjustment=prepared;preparedInputCount=inputs.length;}
       uploadIssues(prepared.filter(file=>file.error&&!draftRemovedFiles.has(file.id)).map(file=>({file:file.name,reason:file.error})));
       status('已完成','success');return;
     }
-    const r=await InvoicePrototype.arrange(PDFLib,prepared,Number($('#layout').value),{
+    const options={
       scales:draftScales,offsets:draftOffsets,angles:draftAngles,
       order:adjusting?draftOrder:undefined,
       segments:adding?draftSegments:adjusting?effectiveSegments(draftOrder.length):draftSegments,
       orientation:$('#orientation').value,layerOrder:adjusting?draftLayerOrder:undefined,
       includePreview:!adjusting||adding,appendRemaining:adding?sourceRows.length+1:false,clampOffsets:false,
       pageNumberMode:$('#page-number-mode').value,removedInputIds:draftRemovedFiles
-    });
+    };
+    const layout=Number($('#layout').value);
+    const r=typeof arrangeForPrint==='function'?await arrangeForPrint(prepared,layout,options):await InvoicePrototype.arrange(PDFLib,prepared,layout,options);
     if(!r.bytes){
       r.rejected.forEach(x=>{const li=document.createElement('li');li.textContent=x.file+'：'+x.reason;$('#issues').append(li);});
       uploadIssues(r.rejected);status('没有可排版文件，请检查提示','error');return;
@@ -250,10 +275,13 @@ async function generatePrint(adjusting,retryFailed=false){
     editorNodes.forEach((_,sequence)=>paintDirectSource(sequence));
     $('#adjustment').hidden=false;$('#preview').hidden=true;$('#empty').hidden=true;
     if(fitAfterGeneration)fitPreviewPage();
-    if(!adjusting||adding)uploadIssues(r.rejected);
+    if(!adjusting||adding){
+      const deferredIds=new Set(prepared.filter(file=>file.deferred).map(file=>file.id));
+      uploadIssues(r.rejected.filter(file=>!deferredIds.has(file.inputId)));
+    }
     status('已完成','success');
   }catch(e){
     if(!adjusting){disposeDirectPreview();$('#empty').hidden=false;uploadNotice('未完成文档处理',e.message);}
     status((adjusting?'更新失败，当前调整已保留：':'未生成可编辑预览：')+e.message,'error');
-  }finally{setBusy(false);if(preparedForAdjustment)$('#build span').textContent=layoutSettingsPending()?'更新打印稿':'生成打印稿';}
+  }finally{setBusy(false);}
 }

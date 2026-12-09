@@ -1,4 +1,6 @@
 let sourcePreviewUrls=[],sourcePreviews=new Map(),editorNodes=new Map(),pdfRendererPromise,activePreview;
+let paperRecords=new Map();
+const virtualPreviewThreshold=16,previewCachePages=48,previewCacheBytes=48*1024*1024;
 let layerMenu;
 function closeLayerMenu(){if(layerMenu){layerMenu.remove();layerMenu=null;}}
 function openLayerMenu(event,sequence){
@@ -28,11 +30,66 @@ async function previewStep(promise){
 }
 function disposeDirectPreview(){
   if(activePreview){activePreview.cancelled=true;activePreview.observer?.disconnect();activePreview.task.destroy().catch(()=>{});activePreview=null;}
-  sourcePreviewUrls.forEach(URL.revokeObjectURL);sourcePreviewUrls=[];sourcePreviews.clear();editorNodes.clear();$('#paper-editor').replaceChildren();$('#paper-editor').hidden=true;
+  sourcePreviewUrls.forEach(URL.revokeObjectURL);sourcePreviewUrls=[];sourcePreviews.clear();editorNodes.clear();paperRecords.clear();$('#paper-editor').replaceChildren();$('#paper-editor').hidden=true;
 }
 function refreshPreviewObserver(){
-  const observer=activePreview?.observer;if(!observer)return;
-  observer.disconnect();document.querySelectorAll('.editable-paper').forEach(paper=>observer.observe(paper));
+  const state=activePreview;if(!state)return;
+  state.observer?.disconnect();
+  const root=previewScrollsInternally()?previewCanvas:null;
+  state.observerRoot=root;
+  state.observer=new IntersectionObserver(entries=>{
+    if(state!==activePreview)return;
+    for(const entry of entries){
+      const record=paperRecords.get(Number(entry.target.dataset.outputPage));
+      if(!record||entry.target!==record.paper)continue;
+      record.nearby=entry.isIntersecting;
+      if(entry.isIntersecting)mountPaper(record,state);
+      else if(paperRecords.size>virtualPreviewThreshold)unmountPaper(record);
+    }
+    trimSourcePreviews(state);
+  },{root,rootMargin:'360px 0px'});
+  for(const record of paperRecords.values())state.observer.observe(record.paper);
+}
+function syncPreviewObserverRoot(){
+  if(activePreview&&activePreview.observerRoot!==(previewScrollsInternally()?previewCanvas:null))refreshPreviewObserver();
+}
+function mountPaper(record,state=activePreview){
+  if(!record.mounted){
+    record.mounted=true;
+    for(const row of record.rows)addSourceToPaper(record.paper,row,sourcePreviews.get(row.sequence));
+  }
+  if(state)for(const row of record.rows)queueSourcePreview(state,row);
+}
+function unmountPaper(record){
+  if(!record.mounted||dragState||record.paper.contains(document.activeElement)||record.rows.some(row=>row.sequence===selectedSource))return;
+  if(activePreview){
+    const ids=new Set(record.rows.map(row=>row.sequence));
+    activePreview.queue=activePreview.queue.filter(row=>{
+      if(!ids.has(row.sequence))return true;
+      activePreview.queued.delete(row.sequence);return false;
+    });
+  }
+  for(const row of record.rows)editorNodes.delete(row.sequence);
+  record.paper.querySelector('.paper-surface').replaceChildren();
+  record.mounted=false;
+}
+function trimSourcePreviews(state){
+  if(state!==activePreview)return;
+  for(const [id,url] of state.previews){
+    if(state.previews.size<=previewCachePages&&state.cachedBytes<=previewCacheBytes)break;
+    const node=editorNodes.get(id);
+    if(id===selectedSource||node&&paperRecords.get(node.row.outputPage)?.nearby)continue;
+    if(node){node.img.removeAttribute('src');node.img.hidden=true;}
+    state.previews.delete(id);state.cachedBytes-=state.sizes.get(id)||0;state.sizes.delete(id);
+    const index=state.urls.indexOf(url);if(index!==-1)state.urls.splice(index,1);
+    URL.revokeObjectURL(url);
+  }
+}
+function markPreviewFailure(state,row){
+  if(state.cancelled)return;
+  state.failed.add(row.sequence);
+  const node=editorNodes.get(row.sequence);
+  if(node){node.retry.hidden=false;node.clip.classList.add('preview-error');}
 }
 async function renderSourcePreview(state,row){
   if(state.cancelled)return;
@@ -46,17 +103,20 @@ async function renderSourcePreview(state,row){
     if(!blob)throw Error('无法创建文档预览');
     if(state.cancelled)return;
     const src=URL.createObjectURL(blob);state.urls.push(src);state.previews.set(row.sequence,src);
-    const node=activePreview===state?editorNodes.get(row.sequence):null;if(node){node.img.src=src;node.img.hidden=false;}
+    state.sizes.set(row.sequence,blob.size);state.cachedBytes+=blob.size;
+    const node=activePreview===state?editorNodes.get(row.sequence):null;
+    if(node){node.img.src=src;node.img.hidden=false;node.retry.hidden=true;node.clip.classList.remove('preview-error');}
+    trimSourcePreviews(state);
   }finally{if(canvas)canvas.width=canvas.height=0;page.cleanup();}
 }
 function queueSourcePreview(state,row){
-  if(state.cancelled||state.previews.has(row.sequence)||state.queued.has(row.sequence))return;
+  if(state.cancelled||state.previews.has(row.sequence)||state.queued.has(row.sequence)||state.failed.has(row.sequence))return;
   state.queued.add(row.sequence);state.queue.push(row);pumpSourcePreviews(state);
 }
 function pumpSourcePreviews(state){
   while(!state.cancelled&&state.running<2&&state.queue.length){
     const row=state.queue.shift();state.running++;
-    renderSourcePreview(state,row).catch(()=>{if(!state.cancelled)editorNodes.get(row.sequence)?.clip.classList.add('preview-error')})
+    renderSourcePreview(state,row).catch(()=>markPreviewFailure(state,row))
       .finally(()=>{state.running--;state.queued.delete(row.sequence);pumpSourcePreviews(state)});
   }
 }
@@ -70,41 +130,33 @@ async function renderDirectPreview(bytes,rows,onReady){
   const task=renderer.getDocument({data:bytes.slice(),isEvalSupported:false,stopAtErrors:true,
     cMapUrl:new URL('./assets/pdfjs/cmaps/',location.href).href,cMapPacked:true,
     standardFontDataUrl:new URL('./assets/pdfjs/standard_fonts/',location.href).href,useWasm:false});
-  const state={task,doc:null,queue:[],queued:new Set(),running:0,cancelled:false,observer:null,urls:[],previews:new Map()};
+  const state={task,doc:null,queue:[],queued:new Set(),running:0,cancelled:false,observer:null,urls:[],previews:new Map(),failed:new Set(),sizes:new Map(),cachedBytes:0};
   try{
     state.doc=await previewStep(task.promise);
-    const first=rows.filter(row=>row.outputPage===rows[0].outputPage);let next=0;
-    const workers=await Promise.allSettled(Array.from({length:Math.min(2,first.length)},async()=>{
-      while(next<first.length)await renderSourcePreview(state,first[next++]);
-    }));
-    const failed=workers.find(result=>result.status==='rejected');if(failed)throw failed.reason;
     disposeDirectPreview();sourcePreviewUrls=state.urls;sourcePreviews=state.previews;activePreview=state;onReady?.();
-    rebuildDirectPapers(rows);$('#paper-editor').hidden=false;$('#empty').hidden=true;
-    state.observer=new IntersectionObserver(entries=>{
-      for(const entry of entries)if(entry.isIntersecting){
-        const sheet=Number(entry.target.dataset.outputPage);
-        for(const row of (adjustmentRows.length?adjustmentRows:rows).filter(row=>row.outputPage===sheet))queueSourcePreview(state,row);
-      }
-    },{root:null,rootMargin:'400px 0px'});
-    refreshPreviewObserver();
+    $('#paper-editor').hidden=false;$('#empty').hidden=true;rebuildDirectPapers(rows);
   }catch(e){state.cancelled=true;state.observer?.disconnect();state.task.destroy().catch(()=>{});state.urls.forEach(URL.revokeObjectURL);if(activePreview===state)disposeDirectPreview();throw e;}
 }
 function rebuildDirectPapers(rows){
   const focused=document.activeElement,focusId=focused?.dataset?.sourceId;
-  editorNodes.clear();$('#paper-editor').replaceChildren();const papers=new Map();
+  editorNodes.clear();$('#paper-editor').replaceChildren();paperRecords=new Map();
   if(!rows.length){const message=document.createElement('p');message.className='direct-empty';message.setAttribute('role','status');message.textContent='没有可打印的页面';$('#paper-editor').append(message);}
   for(const row of rows){
     const dims=InvoicePrototype.paperLayout(row.perPage||Number($('#layout').value),row.orientation||$('#orientation').value);
-    let paper=papers.get(row.outputPage);
-    if(!paper){
-      paper=document.createElement('figure');paper.className='editable-paper';paper.style.aspectRatio=dims.W+'/'+dims.H;paper.dataset.outputPage=String(row.outputPage);
+    let record=paperRecords.get(row.outputPage);
+    if(!record){
+      const paper=document.createElement('figure');paper.className='editable-paper';paper.style.aspectRatio=dims.W+'/'+dims.H;paper.dataset.outputPage=String(row.outputPage);
       paper.style.setProperty('--source-font',(800/dims.W)+'cqw');paper.setAttribute('aria-label','A4 第 '+row.outputPage+' 页');
       const surface=document.createElement('div');surface.className='paper-surface';paper.append(surface);
-      const caption=document.createElement('figcaption');caption.textContent='A4 第 '+row.outputPage+' 页';paper.append(caption);papers.set(row.outputPage,paper);$('#paper-editor').append(paper);
+      const caption=document.createElement('figcaption');caption.textContent='A4 第 '+row.outputPage+' 页';paper.append(caption);
+      record={paper,rows:[],mounted:false,nearby:false};paperRecords.set(row.outputPage,record);$('#paper-editor').append(paper);
     }
-    addSourceToPaper(paper,row,sourcePreviews.get(row.sequence));
+    record.rows.push(row);
   }
-  $('#paper-editor').classList.toggle('single-paper',papers.size===1);
+  const first=paperRecords.values().next().value;
+  for(const record of paperRecords.values())if(paperRecords.size<=virtualPreviewThreshold||record===first||
+    record.rows.some(row=>row.sequence===Number(focusId)||row.sequence===selectedSource))mountPaper(record,null);
+  $('#paper-editor').classList.toggle('single-paper',paperRecords.size===1);
   sizePreview();
   refreshPreviewObserver();
   if(focusId&&editorNodes.has(Number(focusId)))editorNodes.get(Number(focusId)).clip.focus({preventScroll:true});
@@ -131,7 +183,10 @@ function addSourceToPaper(paper,row,src){
   const remove=document.createElement('button');remove.type='button';remove.className='delete-source';remove.setAttribute('aria-label','从打印稿删除 '+row.file+' 原第 '+row.sourcePage+' 页');remove.title='删除此页（选中后也可按 Delete、退格键或 Enter）';
   remove.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v6m4-6v6"/></svg>';
   remove.onpointerdown=e=>e.stopPropagation();remove.onclick=e=>{e.stopPropagation();deleteDirectSource(row.sequence)};selection.append(remove);
-  surface.append(selection);editorNodes.set(row.sequence,{paper,border,clip,img,selection,badge,row,insideNumber,outsideNumber});
+  const retry=document.createElement('button');retry.type='button';retry.className='preview-retry';retry.textContent='重试预览';
+  const failed=!!activePreview?.failed.has(row.sequence);retry.hidden=!failed;clip.classList.toggle('preview-error',failed);
+  retry.onclick=()=>{if(activePreview){retry.hidden=true;activePreview.failed.delete(row.sequence);queueSourcePreview(activePreview,row);}};
+  surface.append(selection,retry);editorNodes.set(row.sequence,{paper,border,clip,img,selection,badge,row,insideNumber,outsideNumber,retry});
   border.onpointerdown=e=>startDirectMove(e,row,border);
   border.oncontextmenu=e=>openLayerMenu(e,row.sequence);
   clip.title='拖动页面主体至目标页中央，松手交换；边缘重叠只移动；右键调整层次';
@@ -143,8 +198,9 @@ function addSourceToPaper(paper,row,src){
 }
 function paintDirectSource(sequence){
   const node=editorNodes.get(sequence);if(!node)return;
-  const {row,img,selection,badge,insideNumber,outsideNumber}=node,pct=scaleValue(draftScales,sequence),g=rowGeometry(row),b=g.content,angle=draftAngles[sequence]||0;
+  const {row,img,selection,badge,insideNumber,outsideNumber,retry}=node,pct=scaleValue(draftScales,sequence),g=rowGeometry(row),b=g.content,angle=draftAngles[sequence]||0;
   positionOnPaper(node.clip,b,g.H,g.W);
+  positionOnPaper(retry,b,g.H,g.W);
   Object.assign(img.style,{left:'0',top:'0',width:'100%',height:'100%',transform:''});
   node.clip.style.transform=angle?'rotate('+angle+'deg)':'';
   node.clip.style.zIndex=String(1+draftLayerOrder.indexOf(sequence));

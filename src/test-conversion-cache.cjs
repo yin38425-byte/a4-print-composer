@@ -1,13 +1,9 @@
 const assert=require('assert/strict'),fs=require('fs'),vm=require('vm'),path=require('path');
-const source=fs.readFileSync(path.join(__dirname,'build.cjs'),'utf8');
-const start=source.indexOf('const conversionCache=new WeakMap();');
-const match=/return out;\s*\}/.exec(source.slice(start));
-assert(start>=0&&match,'conversion bridge must be present');
-const code=source.slice(start,start+match.index+match[0].length);
+const code=fs.readFileSync(path.join(__dirname,'conversion-jobs.js'),'utf8');
 function context(fetch){
- const ctx=vm.createContext({WeakMap,Map,Set,Uint8Array,Array,Promise,crypto:require('crypto').webcrypto,
+ const ctx=vm.createContext({WeakMap,Map,Set,Uint8Array,Array,Promise,AbortController,crypto:require('crypto').webcrypto,
   status(){},uploadNotice(){},trimWordTrailingBlankPages:async bytes=>({bytes,skipped:0}),fetch});
- vm.runInContext(code+'\nglobalThis.prepareMixed=prepareMixed;globalThis.prefetchMixed=prefetchMixed;',ctx);
+ vm.runInContext(code,ctx);
  return ctx;
 }
 const file=(name,digest,value)=>({name,bytes:new Uint8Array([value]).buffer,digest,duplicateChecked:true});
@@ -49,6 +45,7 @@ const file=(name,digest,value)=>({name,bytes:new Uint8Array([value]).buffer,dige
  const prefetched=context(()=>{prefetchCalls++;return new Promise(resolve=>{resolvePrefetch=resolve;});});
  const ahead=file('ahead.docx','ahead',9);
  prefetched.prefetchMixed([ahead]);
+ await new Promise(setImmediate);
  assert.equal(prefetchCalls,1,'Office conversion starts after import, before Generate');
  const awaited=prefetched.prepareMixed([ahead]);
  assert.equal(prefetchCalls,1,'Generate awaits the already running conversion');
@@ -65,6 +62,7 @@ const file=(name,digest,value)=>({name,bytes:new Uint8Array([value]).buffer,dige
   file('picture.png','image-1',41)
  ];
  const pending=parallel.prepareMixed(mixed);
+ await new Promise(setImmediate);
  assert.deepEqual(requests.map(r=>r.url),['./convert/docx','./convert/xlsx','./convert/pptx'],
   'different Office families start together, second Word waits');
  const answer=request=>request.resolve({ok:true,arrayBuffer:async()=>new Uint8Array([request.value]).buffer});
@@ -77,5 +75,43 @@ const file=(name,digest,value)=>({name,bytes:new Uint8Array([value]).buffer,dige
  assert.deepEqual(result.map(r=>r.name),mixed.map(r=>r.name),'source order is preserved');
  assert.deepEqual(result.slice(0,4).map(r=>new Uint8Array(r.bytes)[0]),[11,12,21,31]);
  assert.equal(result[4],mixed[4],'non-Office files pass through untouched');
- console.log('PASS: conversion cache, retry, mixed-family concurrency and stable order');
+
+ const sameFamilyPosts=[];
+ const secondDigest='b'.repeat(64),hitDigest='c'.repeat(64);
+ const cachedBehindCold=context((url,options)=>{
+  if(options.method==='POST')return new Promise(resolve=>sameFamilyPosts.push({value:new Uint8Array(options.body)[0],resolve}));
+  return url.endsWith(hitDigest)?{status:200,arrayBuffer:async()=>new Uint8Array([53]).buffer}:{status:204};
+ });
+ const presentations=[file('cold-first.pptx',digest,51),file('cold-second.pptx',secondDigest,52),file('cached-third.pptx',hitDigest,53)];
+ const full=cachedBehindCold.prepareMixed(presentations);
+ await new Promise(setImmediate);
+ assert.deepEqual(sameFamilyPosts.map(r=>r.value),[51],'only the first uncached PPT starts converting');
+ const ready=await cachedBehindCold.prepareMixed(presentations,{readyOnly:true});
+ assert.deepEqual(ready.map(r=>r.deferred),[true,true,undefined]);
+ assert.equal(new Uint8Array(ready[2].bytes)[0],53,'the cache hit is ready while conversion is blocked');
+ answer(sameFamilyPosts[0]);
+ await new Promise(setImmediate);
+ assert.deepEqual(sameFamilyPosts.map(r=>r.value),[51,52],'cache misses preserve the queue order');
+ answer(sameFamilyPosts[1]);
+ assert.deepEqual((await full).map(r=>new Uint8Array(r.bytes)[0]),[51,52,53]);
+
+ let restarted=0;
+ const controlled=context((url,{signal})=>new Promise((resolve,reject)=>{
+   if(++restarted===1)signal.addEventListener('abort',()=>reject(Error('aborted')));
+   else resolve({ok:true,arrayBuffer:async()=>new Uint8Array([44]).buffer});
+ }));
+ const slow=file('slow.pptx','slow',42),pdf=file('ready.pdf','ready',43);
+ controlled.prefetchMixed([slow,pdf]);
+ await new Promise(setImmediate);
+ const partial=await controlled.prepareMixed([slow,pdf],{readyOnly:true});
+ assert.equal(partial[0].deferred,true);assert.equal(partial[1],pdf);
+ const waiting=controlled.prepareMixed([slow,pdf]);
+ controlled.cancelInputConversion(slow);
+ assert.match((await waiting)[0].error,/已取消/);
+ assert.match((await controlled.prepareMixed([slow]))[0].error,/已取消/);
+ assert.equal(restarted,1,'Generate does not silently restart a cancelled file');
+ await controlled.startOfficeJob(slow,{retryCancelled:true}).promise;
+ assert.equal((await controlled.prepareMixed([slow]))[0].formatName,'converted.pdf');
+ assert.equal(restarted,2);
+ console.log('PASS: cache, retry, family queues, ready-only generation, and targeted cancellation');
 })().catch(e=>{console.error(e);process.exitCode=1});

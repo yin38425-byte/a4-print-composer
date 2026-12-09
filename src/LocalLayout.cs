@@ -85,6 +85,32 @@ public static class LocalLayout {
         if(ext=="xls"||ext=="xlsx")return Type.GetTypeFromProgID("Excel.Application")!=null?"Excel.Application":"KET.Application";
         return Type.GetTypeFromProgID("Word.Application")!=null?"Word.Application":"KWPS.Application";
     }
+    static bool ClientDisconnected(TcpClient client) {
+        try {return client.Client.Poll(0,SelectMode.SelectRead)&&client.Client.Available==0;}
+        catch(SocketException){return true;}
+        catch(ObjectDisposedException){return true;}
+    }
+    static string ReceiveInput(NetworkStream stream,string path,int remaining) {
+        var buffer=new byte[64*1024];
+        using(var file=File.Create(path))
+        using(var hash=System.Security.Cryptography.SHA256.Create()){
+            while(remaining>0){
+                int read=stream.Read(buffer,0,Math.Min(remaining,buffer.Length));
+                if(read==0)throw new IOException("文件未传完");
+                file.Write(buffer,0,read);
+                hash.TransformBlock(buffer,0,read,null,0);
+                remaining-=read;
+            }
+            hash.TransformFinalBlock(buffer,0,0);
+            return BitConverter.ToString(hash.Hash).Replace("-","").ToLowerInvariant();
+        }
+    }
+    static bool WaitForConversionSlot(object gate,TcpClient client) {
+        var timer=Stopwatch.StartNew();
+        while(!ClientDisconnected(client)&&timer.ElapsedMilliseconds<300000)
+            if(Monitor.TryEnter(gate,250))return true;
+        return false;
+    }
     static void Handle(TcpClient client) {
         using(client) {client.ReceiveTimeout=15000;client.SendTimeout=15000;using(var s=client.GetStream())try {
             var header=new List<byte>();int b;
@@ -104,6 +130,11 @@ public static class LocalLayout {
                 Reply(s,200,"text/html; charset=utf-8",Encoding.UTF8.GetBytes(html));return;
             }
             if(req[0]=="GET" && req[1]=="/"+token+"/health") {Reply(s,200,"application/json",Encoding.UTF8.GetBytes("{\"local\":true,\"version\":\""+AppVersion+"\"}"));return;}
+            if(req[0]=="GET" && req[1]=="/"+token+"/assets/print-worker.js"){
+                var file=Path.Combine(root,"assets","print-worker.js");
+                if(!File.Exists(file)){Fail(s,404,"缺少后台排版资源，请完整解压交付包");return;}
+                Reply(s,200,"text/javascript; charset=utf-8",File.ReadAllBytes(file));return;
+            }
             string assetPrefix="/"+token+"/assets/pdfjs/";
             if(req[0]=="GET" && req[1].StartsWith(assetPrefix)) {
                 string name=req[1].Substring(assetPrefix.Length);
@@ -130,27 +161,33 @@ public static class LocalLayout {
             if(!SupportedExtension(ext)){Fail(s,415,"支持 DOCX、DOC、RTF、XLS、XLSX、PPT、PPTX");return;}
             int length;string len;
             if(!fields.TryGetValue("Content-Length",out len)||!int.TryParse(len,out length)||length<1||length>MaxBytes){Fail(s,413,"文件应为1字节至100MB");return;}
-            var data=new byte[length];int read=0;while(read<length){int n=s.Read(data,read,length-read);if(n==0)throw new IOException("文件未传完");read+=n;}
             object conversionLock=ext=="ppt"||ext=="pptx"?slideConversionLock:
                 ext=="xls"||ext=="xlsx"?sheetConversionLock:wordConversionLock;
-            // A second file of the same family waits for Office to finish closing.
-            // The first PDF can already be delivered while that cleanup continues.
-            if(!Monitor.TryEnter(conversionLock,300000)){Fail(s,409,"同类型文档仍在转换，请稍后重试");return;}
+            string job=Path.Combine(Path.GetTempPath(),"local-layout-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(job);
             try{
-                var engine=OfficeEngine(ext);
-                var key=conversionCache.Key(engine,ext,ConversionDiskCache.Hash(data));
-                var cached=conversionCache.Read(key);
-                if(cached!=null){Reply(s,200,"application/pdf",cached);return;}
-                ConvertDocument(data,ext,engine,pdf=>{
-                    conversionCache.Write(key,pdf);
-                    Reply(s,200,"application/pdf",pdf);
-                });
-            }finally{Monitor.Exit(conversionLock);}
+                var input=Path.Combine(job,"input."+ext);var output=Path.Combine(job,"output.pdf");
+                var digest=ReceiveInput(s,input,length);
+                // A second file of the same family waits for Office to close. A cancelled
+                // request leaves the queue without starting an Office process.
+                if(!WaitForConversionSlot(conversionLock,client)){
+                    if(!ClientDisconnected(client))Fail(s,409,"同类型文档仍在转换，请稍后重试");
+                    return;
+                }
+                try{
+                    if(ClientDisconnected(client))return;
+                    var engine=OfficeEngine(ext);
+                    var key=conversionCache.Key(engine,ext,digest);
+                    var cached=conversionCache.Read(key);
+                    if(cached!=null){Reply(s,200,"application/pdf",cached);return;}
+                    ConvertDocument(input,output,engine,pdf=>{
+                        if(ClientDisconnected(client))return;
+                        conversionCache.Write(key,pdf);
+                        Reply(s,200,"application/pdf",pdf);
+                    });
+                }finally{Monitor.Exit(conversionLock);}
+            }finally{try{Directory.Delete(job,true);}catch{}}
         }catch(Exception e){try{Fail(s,422,e.Message);}catch{}}}}
-    static void ConvertDocument(byte[] data,string ext,string engine,Action<byte[]> onReady) {
-        string job=Path.Combine(Path.GetTempPath(),"local-layout-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(job);
-        try {
-            string input=Path.Combine(job,"input."+ext), output=Path.Combine(job,"output.pdf");File.WriteAllBytes(input,data);
+    static void ConvertDocument(string input,string output,string engine,Action<byte[]> onReady) {
             var info=new ProcessStartInfo(Path.Combine(root,"OfficeConvert.exe"),"\""+input+"\" \""+output+"\" "+engine) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardError=true,RedirectStandardOutput=true};
             using(var process=Process.Start(info)) {
                 var errors=new StringBuilder();
@@ -170,6 +207,5 @@ public static class LocalLayout {
                     try {if(!process.WaitForExit(300000))process.Kill();}catch{}
                 }
             }
-        } finally {try{Directory.Delete(job,true);}catch{}}
     }
 }
