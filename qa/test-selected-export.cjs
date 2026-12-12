@@ -20,6 +20,14 @@ async function containsText(bytes,text){
   const [artwork]=await doc.embedPdf(donor,[0]);deleted.drawPage(artwork);
   retained.node.setXObject(lib.PDFName.of('UnusedDeletedArtwork'),artwork.ref);
   const input={name:'original.pdf',bytes:await doc.save(),duplicateChecked:true};
+  const whole=await core.arrange(lib,[input],2,{order:[3,2,1],angles:{1:90},pageNumberMode:'inside',includePreview:true});
+  const printed=await lib.PDFDocument.load(whole.bytes),preview=await lib.PDFDocument.load(whole.previewBytes);
+  assert.equal(printed.getPageCount(),2);
+  assert.deepEqual(whole.manifest.map(row=>row.sourcePage),[3,2,1]);
+  assert.deepEqual(preview.getPages().map(page=>[page.getWidth(),page.getHeight()]),[[400,300],[300,400],[400,300]]);
+  assert.equal(preview.context.enumerateIndirectObjects().filter(([,x])=>x instanceof lib.PDFPageLeaf).length,3);
+  assert.equal(await containsText(whole.previewBytes,'DELETED_PAGE_QA'),true);
+  assert.equal(await containsText(whole.previewBytes,'RETAINED_PAGE_QA'),true);
   const result=await core.arrange(lib,[input],2,{order:[2,3],layerOrder:[1,2,3],includePreview:true});
   assert.deepEqual(result.manifest.map(({sourcePage,width,height})=>[sourcePage,width,height]),[[2,300,400],[3,400,300]]);
   assert.equal(await containsText(result.bytes,'RETAINED_PAGE_QA'),true);

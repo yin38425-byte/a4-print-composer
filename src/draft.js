@@ -8,6 +8,7 @@ const [draftLabel,draftRestore,draftDelete]=draftLine.children;
 let draftEnabled=false,draftOffer=null,draftRevision='none',draftKnown=new Set(),draftFingerprint=null;
 let draftDirty=false,draftInFlight=false,draftTimer=null,draftFault='';
 const draftDigests=new WeakMap();
+const draftOriginalLoads=new WeakMap();
 
 async function draftRequest(path='',options={}){
   const response=await fetch('./draft'+path,{...options,headers:{...draftHeader,...options.headers}});
@@ -66,7 +67,8 @@ async function saveLocalDraft(){
   draftDirty=false;draftInFlight=true;draftFault='';paintDraft();
   const headers={'X-Layout-Draft-Base':draftRevision};
   try{
-    const {blobs,document}=await describeDraft(captureDraft());
+    const snapshot=captureDraft();
+    const {blobs,document}=await describeDraft(snapshot);
     const fingerprint=JSON.stringify(document);
     if(fingerprint===draftFingerprint)return;
     if(!document.files.length){
@@ -75,7 +77,8 @@ async function saveLocalDraft(){
       return;
     }
     for(const [digest,bytes] of blobs)if(!draftKnown.has(digest)){
-      await draftRequest('/blob/'+digest,{method:'PUT',body:bytes,headers:{'Content-Type':'application/octet-stream'}});
+      const body=bytes??await readDraftOriginal(snapshot.files.find(file=>file.digest===digest));
+      await draftRequest('/blob/'+digest,{method:'PUT',body,headers:{'Content-Type':'application/octet-stream'}});
       draftKnown.add(digest);
     }
     const revision=crypto.randomUUID().replace(/-/g,'');
@@ -109,6 +112,14 @@ async function loadDraftBlob(digest,size){
   if((size!==undefined&&bytes.byteLength!==size)||await draftDigest(bytes)!==digest)throw Error('草稿文件校验失败');
   return bytes;
 }
+function readDraftOriginal(file){
+  if(file.bytes)return Promise.resolve(file.bytes);
+  if(!draftOriginalLoads.has(file))draftOriginalLoads.set(file,loadDraftBlob(file.digest,file.size).then(bytes=>{
+    file.bytes=bytes;
+    return bytes;
+  }).finally(()=>draftOriginalLoads.delete(file)));
+  return draftOriginalLoads.get(file);
+}
 async function restoreLocalDraft(){
   if(!draftOffer||busy||inputs.length||draftInFlight)return;
   const document=draftOffer;
@@ -116,9 +127,11 @@ async function restoreLocalDraft(){
   try{
     uploadNotice('正在恢复草稿','','progress');
     const sources=new Map(),files=[];
+    const convertedIds=new Set(document.prepared?.filter(item=>item.digest&&!item.error).map(item=>item.id));
     for(const file of document.files){
-      if(!sources.has(file.digest))sources.set(file.digest,await loadDraftBlob(file.digest,file.size));
-      files.push({...file,bytes:sources.get(file.digest),duplicateChecked:true});
+      // Restoring the print layout only needs the prepared PDF for converted Office files.
+      if(!convertedIds.has(file.id)&&!sources.has(file.digest))sources.set(file.digest,await loadDraftBlob(file.digest,file.size));
+      files.push({...file,bytes:sources.get(file.digest)??null,duplicateChecked:true});
     }
     let prepared=null,result=null,rendered=document.state;
     if(document.prepared){
@@ -130,7 +143,7 @@ async function restoreLocalDraft(){
         if(!sources.has(item.digest))sources.set(item.digest,await loadDraftBlob(item.digest));
         prepared.push({id:file.id,name:file.name,formatName:item.formatName,bytes:sources.get(item.digest),duplicateChecked:true,skippedTrailingBlankPages:item.skipped});
       }
-      rendered={...document.state,settings:document.applied?.settings||document.state.settings};
+      rendered={...document.state,fileOrder:document.applied?.fileOrder||[],settings:document.applied?.settings||document.state.settings};
       const {layout,orientation,pageNumbers}=rendered.settings;
       const segments=usableSegments(rendered.order.length,rendered.segments,layout,orientation);
       result=await arrangeForPrint(prepared,layout,{order:rendered.order,scales:rendered.scales,offsets:rendered.offsets,angles:rendered.angles,
@@ -143,11 +156,16 @@ async function restoreLocalDraft(){
     sourceRows=document.sources;adjustmentRows=result?.manifest||[];
     restoreEditorState(rendered);
     if(prepared){
+      appliedFileOrder=[...inputFileOrder];
       await renderDirectPreview(result.previewBytes,adjustmentRows);
       if(result.bytes)renderPrintDownloads(result,prepared.filter(file=>!draftRemovedFiles.has(file.id)),rendered);
       appliedState=editorState();
       appliedLayout=rendered.settings.layout;appliedOrientation=rendered.settings.orientation;appliedPageNumberMode=rendered.settings.pageNumbers;
       $('#adjustment').hidden=false;fitPreviewPage();
+    }
+    if(prepared){
+      const filesById=new Map(files.map(file=>[file.id,file]));
+      for(const item of prepared)restoreOfficeResult(filesById.get(item.id),item);
     }
     restoreEditorState(document.state);
     $('#segment-rules').replaceChildren();

@@ -11,7 +11,8 @@ public static partial class OfficeConvert {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint processId);
     [STAThread]
     public static int Main(string[] args) {
-        if(args.Length != 3) return 2;
+        bool preview=args.Length==4&&args[3]=="--preview";
+        if(args.Length!=3&&!preview)return 2;
         string input=Path.GetFullPath(args[0]), output=Path.GetFullPath(args[1]);
         string engine=args[2]; dynamic app=null, doc=null; bool owned=false; uint presentationProcess=0;
         bool timed=Environment.GetEnvironmentVariable("LOCAL_LAYOUT_TIMING")=="1";
@@ -36,13 +37,18 @@ public static partial class OfficeConvert {
                 app.DisplayAlerts=1; // ppAlertsNone; PowerPoint does not allow Application.Visible=false.
                 doc=OpenPresentation(app,input); // read-only, no presentation window
                 Timing(clock,"open");
-                ExportPresentation(doc,output,clock);
+                ExportPresentation(doc,output,clock,preview&&engine=="PowerPoint.Application");
             }else if(spreadsheet){
                 app.DisplayAlerts=false;app.EnableEvents=false;app.AskToUpdateLinks=false;
                 doc=app.Workbooks.Open(Filename:input,UpdateLinks:0,ReadOnly:true,Password:password,WriteResPassword:password,
                     IgnoreReadOnlyRecommended:true,Notify:false,AddToMru:false,CorruptLoad:0);
                 Timing(clock,"open");
-                if((bool)doc.HasVBProject||(int)doc.Excel4MacroSheets.Count>0||(int)doc.Excel4IntlMacroSheets.Count>0)throw new Exception("不支持带宏表格，请另存为不含宏的XLSX后重试");
+                // WPS reports a phantom international macro sheet in ordinary XLSX files.
+                // For this format Validate checks the package's macro types and relationships.
+                bool checkInternationalMacroCount=engine!="KET.Application"||ext!=".xlsx";
+                if((bool)doc.HasVBProject||(int)doc.Excel4MacroSheets.Count>0||
+                    (checkInternationalMacroCount&&(int)doc.Excel4IntlMacroSheets.Count>0))
+                    throw new Exception("不支持带宏表格，请另存为不含宏的XLSX后重试");
                 if((int)doc.Connections.Count>0)throw new Exception("不支持外部数据连接，请先保存静态副本");
                 Timing(clock,"inspect");
                 doc.ExportAsFixedFormat(Type:0,Filename:output,Quality:0,IncludeDocProperties:false,IgnorePrintAreas:false,OpenAfterPublish:false);
@@ -80,7 +86,7 @@ public static partial class OfficeConvert {
             Timing(clock,"close");
         }
     }
-    static void ExportPresentation(dynamic doc,string output,Stopwatch clock){
+    static void ExportPresentation(dynamic doc,string output,Stopwatch clock,bool preview){
         if((bool)doc.HasVBProject)throw new Exception("不支持带宏演示文稿，请另存为不含宏的PPTX后重试");
         if((int)doc.Slides.Count>MaxPages)throw new Exception("演示文稿超过300页，请拆分后再试");
         // Preserve hidden slides and source order, without notes or handout formatting.
@@ -90,7 +96,30 @@ public static partial class OfficeConvert {
             finally{if(transition!=null)Marshal.FinalReleaseComObject((object)transition);Marshal.FinalReleaseComObject((object)slide);}
         }
         Timing(clock,"inspect");
+        // Keep the COM range alive until the full export has completed. Releasing
+        // it or clearing the collection earlier can disconnect PowerPoint.
+        dynamic options=null,ranges=null,range=null;
+        if(preview&&(int)doc.Slides.Count>=80){
+            var stage=output+".partial.pdf";
+            try{
+                options=doc.PrintOptions;
+                ranges=options.Ranges;
+                ranges.ClearAll();
+                range=ranges.Add(1,8);
+                options.RangeType=4;
+                doc.ExportAsFixedFormat(stage,2,2,0,1,1,-1,range,4,"",false,false,true,true,false);
+                File.Move(stage,output+".preview.pdf");
+                Timing(clock,"preview");
+            }catch(Exception){/* The optional preview must not block a full export. */}
+            finally{
+                if(options!=null)try{options.RangeType=1;}catch{}
+                try{File.Delete(stage);}catch{}
+            }
+        }
         doc.ExportAsFixedFormat(output,2,2,0,1,1,-1,new DispatchWrapper(null),1,"",false,false,true,true,false);
+        GC.KeepAlive((object)range);
+        GC.KeepAlive((object)ranges);
+        GC.KeepAlive((object)options);
         Timing(clock,"export");
     }
     static void Timing(Stopwatch clock,string stage) {
@@ -106,17 +135,28 @@ public static partial class OfficeConvert {
     static void Validate(string input,string ext) {
         if(ext==".docx"||ext==".xlsx"||ext==".pptx") {
             try {using(var zip=ZipFile.OpenRead(input)) {
-                if(zip.GetEntry(ext==".pptx"?"ppt/presentation.xml":ext==".xlsx"?"xl/workbook.xml":"word/document.xml")==null||zip.GetEntry("[Content_Types].xml")==null)throw new Exception("缺少文档内容");
+                var contentTypes=zip.GetEntry("[Content_Types].xml");
+                if(zip.GetEntry(ext==".pptx"?"ppt/presentation.xml":ext==".xlsx"?"xl/workbook.xml":"word/document.xml")==null||contentTypes==null)throw new Exception("缺少文档内容");
                 if(zip.Entries.Sum(e=>e.Length)>200L*1024*1024)throw new Exception("文档解压后过大");
+                if(ext==".xlsx")foreach(System.Xml.XmlElement part in ReadPackageXml(contentTypes).SelectNodes("/*/*")){
+                    string type=part.GetAttribute("ContentType");
+                    if(type.IndexOf("macroEnabled",StringComparison.OrdinalIgnoreCase)>=0||
+                        type.IndexOf("macrosheet",StringComparison.OrdinalIgnoreCase)>=0||
+                        type.IndexOf("vbaProject",StringComparison.OrdinalIgnoreCase)>=0)
+                        throw new Exception("不支持带宏文档");
+                }
                 foreach(var entry in zip.Entries) {
                     if(entry.FullName.EndsWith("vbaProject.bin",StringComparison.OrdinalIgnoreCase))throw new Exception("不支持带宏文档");
                     if(ext==".xlsx"&&(entry.FullName.StartsWith("xl/macrosheets/",StringComparison.OrdinalIgnoreCase)||entry.FullName.StartsWith("xl/externalLinks/",StringComparison.OrdinalIgnoreCase)||entry.FullName.StartsWith("xl/queryTables/",StringComparison.OrdinalIgnoreCase)||entry.FullName=="xl/connections.xml"))throw new Exception("不支持宏或外部数据连接，请另存为静态XLSX");
-                    if(entry.FullName.EndsWith(".rels",StringComparison.OrdinalIgnoreCase))using(var reader=new StreamReader(entry.Open())) {
-                        var xml=new System.Xml.XmlDocument();xml.XmlResolver=null;
-                        var settings=new System.Xml.XmlReaderSettings {DtdProcessing=System.Xml.DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=4*1024*1024};
-                        using(var xr=System.Xml.XmlReader.Create(reader,settings))xml.Load(xr);
-                        foreach(System.Xml.XmlElement rel in xml.GetElementsByTagName("Relationship"))
-                            if(rel.GetAttribute("TargetMode")=="External"&&!rel.GetAttribute("Type").EndsWith("/hyperlink"))throw new Exception("文档含外部链接资源，请先在办公软件中嵌入资源再处理");
+                    if(entry.FullName.EndsWith(".rels",StringComparison.OrdinalIgnoreCase)) {
+                        foreach(System.Xml.XmlElement rel in ReadPackageXml(entry).GetElementsByTagName("Relationship","*")){
+                            string type=rel.GetAttribute("Type");
+                            if(ext==".xlsx"&&(type.EndsWith("/xlMacrosheet",StringComparison.OrdinalIgnoreCase)||
+                                type.EndsWith("/xlIntlMacrosheet",StringComparison.OrdinalIgnoreCase)||
+                                type.EndsWith("/vbaProject",StringComparison.OrdinalIgnoreCase)))
+                                throw new Exception("不支持带宏文档");
+                            if(rel.GetAttribute("TargetMode")=="External"&&!type.EndsWith("/hyperlink"))throw new Exception("文档含外部链接资源，请先在办公软件中嵌入资源再处理");
+                        }
                     }
                 }
             }}catch(Exception e){throw new Exception(ext.ToUpperInvariant()+"无效或不受支持："+e.Message);}
@@ -125,5 +165,11 @@ public static partial class OfficeConvert {
             if((ext==".doc"||ext==".xls"||ext==".ppt")&&!header.SequenceEqual(new byte[]{0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1}))throw new Exception("文档内容与扩展名不符");
             if(ext==".rtf" && System.Text.Encoding.ASCII.GetString(header).IndexOf("{\\rtf",StringComparison.Ordinal)!=0)throw new Exception("RTF内容无效");
         }
+    }
+    static System.Xml.XmlDocument ReadPackageXml(ZipArchiveEntry entry){
+        var xml=new System.Xml.XmlDocument();xml.XmlResolver=null;
+        var settings=new System.Xml.XmlReaderSettings {DtdProcessing=System.Xml.DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=4*1024*1024};
+        using(var stream=entry.Open())using(var reader=System.Xml.XmlReader.Create(stream,settings))xml.Load(reader);
+        return xml;
     }
 }

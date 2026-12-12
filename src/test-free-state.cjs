@@ -1,5 +1,5 @@
 const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),path=require('path');
-const {geometry,paperLayout,pagePlan}=require('./layout-core');
+const {geometry,paperLayout,pagePlan,orderByFile}=require('./layout-core');
 const fields=new Map(),stats={converted:0,previewed:0,exports:0,fail:false},nodes=new Map();
 const classes=()=>{const set=new Set();return {add:c=>set.add(c),remove:(...cs)=>cs.forEach(c=>set.delete(c)),contains:c=>set.has(c),toggle:(c,on)=>on?set.add(c):set.delete(c)}};
 const el=()=>({value:'2',style:{},hidden:false,disabled:false,children:[],classList:classes(),replaceChildren(){this.children=[]},append(...cs){this.children.push(...cs)},get lastElementChild(){return this.children.at(-1)},removeAttribute(){},setAttribute(){},remove(){},focus(){}});
@@ -10,7 +10,7 @@ const documentListeners=new Map();
 const ctx=vm.createContext({$,console,Blob,structuredClone,PDFLib:{},editorNodes:nodes,paintDirectSource:()=>{},rebuildDirectPapers:rebuild,
  DirectGeometry:require('./direct-geometry'),window:{scrollY:0,innerWidth:1000,innerHeight:800,addEventListener(){}},document:{createElement:el,body:el(),addEventListener:(n,f)=>documentListeners.set(n,f),removeEventListener:n=>documentListeners.delete(n)},URL:{createObjectURL:()=>`blob:${Math.random()}`,revokeObjectURL:()=>{}},
  prepareMixed:async f=>{stats.converted++;return f},renderDirectPreview:async()=>{stats.previewed++},disposeDirectPreview:()=>{},fitPreviewPage:()=>{},updateDiagram:()=>{},sizePreview:()=>{},uploadNotice:()=>{},uploadIssues:()=>{},
- InvoicePrototype:{geometry,paperLayout,pagePlan,arrange:async(lib,files,layout,opt)=>{
+ InvoicePrototype:{geometry,paperLayout,pagePlan,orderByFile,arrange:async(lib,files,layout,opt)=>{
   stats.exports++;if(stats.fail)throw Error('export failed');const order=opt.order??[1,2,3];
   return {bytes:new Uint8Array([1]),previewBytes:new Uint8Array([2]),manifest:order.map((id,i)=>({...rows[id-1],position:i+1,slot:i%layout+1,outputPage:Math.floor(i/layout)+1,zoomPercent:opt.scales[id]??100})),rejected:[]};}},status:()=>{},renderManifest:()=>{}});
 vm.runInContext(`let inputs=[{name:'a.docx'}],busy=false,urls=[];function setBusy(v){busy=v;syncAdjustmentControls()}function clearOutput(){resetAdjustment()}`+['direct-ui.js','direct-drag.js'].map(f=>fs.readFileSync(path.join(__dirname,f),'utf8')).join('\n'),ctx);

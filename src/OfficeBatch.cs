@@ -17,7 +17,8 @@ public static partial class OfficeConvert {
             string line;
             while((line=Console.ReadLine())!=null) {
                 var paths=line.Split(' ');
-                if(paths.Length!=2)return 2;
+                bool preview=paths.Length==3&&paths[2]=="--preview";
+                if(paths.Length!=2&&!preview)return 2;
                 string input=DecodeBatchField(paths[0]),output=DecodeBatchField(paths[1]);
                 try {
                     var ext=Path.GetExtension(input).ToLowerInvariant();
@@ -40,7 +41,7 @@ public static partial class OfficeConvert {
                     try{GetWindowThreadProcessId(new IntPtr((int)app.HWND),out officePid);}catch{}
                 }
                 if(!IsUnattendedPresentationApp(app))throw new Exception("PowerPoint 有已打开的窗口，请保存并关闭后重试");
-                if(!ConvertBatchPresentation(app,input,output))return 1;
+                if(!ConvertBatchPresentation(app,input,output,preview))return 1;
             }
             return 0;
         } catch(Exception error) {WriteBatchError("STOP",error.Message);return 1;}
@@ -58,7 +59,7 @@ public static partial class OfficeConvert {
         return (int)app.Presentations.Count==0&&(int)app.Visible==0;
     }
 
-    static bool ConvertBatchPresentation(dynamic app,string input,string output) {
+    static bool ConvertBatchPresentation(dynamic app,string input,string output,bool preview) {
         dynamic doc=null;
         Exception failure=null;
         bool cleanupFailed=false;
@@ -67,7 +68,7 @@ public static partial class OfficeConvert {
             app.DisplayAlerts=1;
             app.AutomationSecurity=3;
             doc=OpenPresentation(app,input);
-            ExportPresentation(doc,output,null);
+            ExportPresentation(doc,output,null,preview);
             if(!File.Exists(output)||new FileInfo(output).Length<5)throw new Exception("没有生成PDF");
             WriteBatchLine("OK");
         } catch(Exception error) {failure=error;}

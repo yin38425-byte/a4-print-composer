@@ -5,6 +5,7 @@ let layerMenu;
 function closeLayerMenu(){if(layerMenu){layerMenu.remove();layerMenu=null;}}
 function openLayerMenu(event,sequence){
   if(busy||dragState||layoutSettingsPending())return;
+  if(multiPageMode){event.preventDefault();return;}
   event.preventDefault();event.stopPropagation();closeLayerMenu();selectDirectSource(sequence);
   const siblings=sheetLayerIds(sequence),position=siblings.indexOf(sequence);
   const menu=document.createElement('div');menu.className='layer-menu';menu.setAttribute('role','menu');menu.setAttribute('aria-label','叠放顺序');
@@ -187,13 +188,32 @@ function addSourceToPaper(paper,row,src){
   const failed=!!activePreview?.failed.has(row.sequence);retry.hidden=!failed;clip.classList.toggle('preview-error',failed);
   retry.onclick=()=>{if(activePreview){retry.hidden=true;activePreview.failed.delete(row.sequence);queueSourcePreview(activePreview,row);}};
   surface.append(selection,retry);editorNodes.set(row.sequence,{paper,border,clip,img,selection,badge,row,insideNumber,outsideNumber,retry});
-  border.onpointerdown=e=>startDirectMove(e,row,border);
+  const pick=e=>{
+    if(isMultiPageGesture(e))selectPageInBatch(row.sequence,e);
+    else selectDirectSource(row.sequence);
+    clip.focus({preventScroll:true});
+  };
+  border.onclick=pick;
+  border.onpointerdown=e=>{if(!isMultiPageGesture(e))startDirectMove(e,row,border);};
   border.oncontextmenu=e=>openLayerMenu(e,row.sequence);
   clip.title='拖动页面主体至目标页中央，松手交换；边缘重叠只移动；右键调整层次';
-  clip.onclick=()=>{selectDirectSource(row.sequence);clip.focus({preventScroll:true});};
-  clip.onpointerdown=e=>startDirectMove(e,row,clip);
+  clip.onclick=pick;
+  clip.onpointerdown=e=>{if(!isMultiPageGesture(e))startDirectMove(e,row,clip);};
   clip.oncontextmenu=e=>openLayerMenu(e,row.sequence);
-  clip.onkeydown=e=>{if(e.key==='ContextMenu'||e.shiftKey&&e.key==='F10'){e.preventDefault();openLayerMenu(e,row.sequence)}else if(e.key==='Enter'||e.key==='Delete'||e.key==='Backspace'){e.preventDefault();if(selectedSource===row.sequence)deleteDirectSource(row.sequence);else selectDirectSource(row.sequence)}else if(e.key===' '){e.preventDefault();selectDirectSource(row.sequence)}else if(e.altKey)keyboardSwap(e,row);else keyboardMove(e,row)};
+  clip.onkeydown=e=>{
+    if(e.key==='ContextMenu'||e.shiftKey&&e.key==='F10'){e.preventDefault();openLayerMenu(e,row.sequence);return;}
+    if((e.key===' '||e.key==='Enter')&&isMultiPageGesture(e)){e.preventDefault();selectPageInBatch(row.sequence,e);return;}
+    if(e.key==='Delete'||e.key==='Backspace'||e.key==='Enter'){
+      e.preventDefault();
+      if(e.repeat)return;
+      if(multiPageMode)void deleteDirectPages(selectedPages);
+      else if(selectedSource===row.sequence)void deleteDirectSource(row.sequence);
+      else selectDirectSource(row.sequence);
+      return;
+    }
+    if(e.key===' '){e.preventDefault();selectDirectSource(row.sequence);}
+    else if(!multiPageMode){if(e.altKey)keyboardSwap(e,row);else keyboardMove(e,row);}
+  };
   paintDirectSource(row.sequence);
 }
 function paintDirectSource(sequence){
@@ -214,10 +234,14 @@ function paintDirectSource(sequence){
     Object.assign(outsideNumber.style,{left:(point.x/g.W*100)+'%',top:((g.H-point.y-size)/g.H*100)+'%',fontSize:(size/g.W*100)+'cqw',transform:'translateX(-100%)',zIndex:node.clip.style.zIndex});
   }
   positionOnPaper(selection,b,g.H,g.W);selection.style.transform=angle?'rotate('+angle+'deg)':'';
-  selection.hidden=sequence!==selectedSource;selection.classList.toggle('rotation-snapped',dragState?.kind==='rotate'&&dragState.sequence===sequence&&dragState.snapped);
+  const selected=multiPageMode?selectedPages.has(sequence):sequence===selectedSource;
+  selection.hidden=!selected;
+  selection.classList.toggle('batch-selection',multiPageMode);
+  selection.classList.toggle('rotation-snapped',dragState?.kind==='rotate'&&dragState.sequence===sequence&&dragState.snapped);
   badge.textContent=scaleText(pct)+' · '+angle+'°';
-  node.clip.setAttribute('aria-pressed',String(sequence===selectedSource));
-  node.clip.setAttribute('aria-label',(sequence===selectedSource?'已选中，按 Delete、退格键或 Enter 删除：':'选择内容：')+row.file+'，原第 '+row.sourcePage+' 页');
-  selection.querySelectorAll('button').forEach(button=>button.disabled=busy||layoutSettingsPending()||!!dragState);
+  node.clip.setAttribute('aria-pressed',String(selected));
+  const label=multiPageMode?(selected?'取消选中：':'加入选择：'):(selected?'已选中，按 Delete、退格键或 Enter 删除：':'选择内容：');
+  node.clip.setAttribute('aria-label',label+row.file+'，原第 '+row.sourcePage+' 页');
+  selection.querySelectorAll('button').forEach(button=>button.disabled=multiPageMode||busy||layoutSettingsPending()||!!dragState);
   node.clip.classList.toggle('moving',dragState?.sequence===sequence&&dragState.kind==='move');
 }

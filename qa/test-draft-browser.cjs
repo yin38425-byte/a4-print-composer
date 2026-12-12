@@ -58,21 +58,49 @@ const removes=(root)=>{if(!fs.existsSync(root))return;for(const e of fs.readdirS
    A.equal(val.state.settings.pageNumbers,'inside');
    const manifest=JSON.parse(fs.readFileSync(p.join(draft,'draft.json'),'utf8'));
    A.equal(manifest.blobs.length,3,'both originals and the converted PPT are stored once');
-   return {...val,url,pages:await pdfPages(page)};
+   const pages=await pdfPages(page);
+   await page.getByRole('button',{name:'调整 synthetic-video.pptx 的顺序'}).press('ArrowUp');
+   await page.waitForFunction(()=>draftStored()&&fileOrderPending());
+   return {...val,url,pages};
   });
   await run(async(page,url,token)=>{
    A.notEqual(url,original.url);
-   let officePosts=0;page.on('request',request=>{if(request.method()==='POST'&&request.url().includes('/convert/'))officePosts++;});
+   let officePosts=0;
+   const restoredBlobs=[];
+   page.on('request',request=>{
+    if(request.method()==='POST'&&request.url().includes('/convert/'))officePosts++;
+    if(request.method()==='GET'&&request.url().includes('/draft/blob/'))restoredBlobs.push(request.url().split('/').pop());
+   });
    await page.goto(url);
    const restore=page.getByRole('button',{name:'恢复草稿',exact:true});
    await restore.waitFor();
    A.equal(await page.evaluate(()=>inputs.length),0);
    await restore.click();
    await page.waitForFunction(()=>!busy&&!draftOffer&&inputs.length===2&&adjustmentRows.length===7,null,{timeout:45000});
-   A.deepEqual(await page.evaluate(()=>editorState()),original.state);
+   A.equal(await page.locator('#list li').filter({hasText:'synthetic-video.pptx'}).locator('.file-task-state').textContent(),'已就绪');
+   const officeSource=await page.evaluate(()=>{
+    const file=inputs.find(input=>officeType(input).family==='ppt');
+    return {digest:file.digest,slim:file.bytes===null,cacheHit:!!readConverted('pptx:'+file.digest)};
+   });
+   A.equal(officeSource.slim,true);
+   A.equal(officeSource.cacheHit,true,'restored conversion can satisfy the next import without re-converting');
+   A.equal(restoredBlobs.includes(officeSource.digest),false,'restore uses the prepared PDF without re-reading the PPT');
+   const {fileOrder,...editor}=await page.evaluate(()=>editorState());
+   A.deepEqual(editor,original.state);
+   A.deepEqual(fileOrder,[2,1]);
    A.deepEqual(await page.evaluate(()=>adjustmentRows),original.rows);
+   A.equal(await page.evaluate(()=>fileOrderPending()),true);
+   await page.locator('#build').click();
+   await page.waitForFunction(()=>!busy&&!fileOrderPending());
+   A.equal(await page.evaluate(()=>adjustmentRows[0].file),'synthetic-video.pptx');
    A.equal(await pdfPages(page),original.pages);
    A.equal(officePosts,0,'restore uses prepared PDFs without Office reconversion');
+   A.equal(await page.evaluate(async()=>{
+    const file=inputs.find(input=>officeType(input).family==='ppt');
+    const [one,two]=await Promise.all([readDraftOriginal(file),readDraftOriginal(file)]);
+    return one===two&&one.byteLength===file.size&&(await draftDigest(one))===file.digest;
+   }),true);
+   A.equal(restoredBlobs.filter(digest=>digest===officeSource.digest).length,1,'on-demand reads share one verified transfer');
    const stale=await fetch(url+'draft',{method:'DELETE',headers:{'X-Local-Token':token,'X-Layout-Draft-Base':'none'}});
    A.equal(stale.status,409);
    A.equal((await fetch(url+'draft',{headers:{'X-Local-Token':token}})).status,200);
@@ -85,6 +113,14 @@ const removes=(root)=>{if(!fs.existsSync(root))return;for(const e of fs.readdirS
    await page.getByRole('button',{name:'恢复草稿',exact:true}).click();
    await page.waitForFunction(()=>!busy&&!draftOffer&&sourceRows.length===8);
    A.equal(await page.evaluate(()=>draftOrder.length),0);
+   await page.evaluate(async()=>{
+    const file=inputs.find(input=>officeType(input).family==='ppt');
+    draftKnown.delete(file.digest);
+    draftFingerprint=null;
+    queueDraftSave();
+    await saveLocalDraft();
+    if(!draftStored()||!draftKnown.has(file.digest)||!file.bytes)throw Error('Draft could not republish a deferred Office original');
+   });
    await page.locator('#direct-reset-all').click();
    await page.waitForFunction(()=>draftStored()&&!adjustmentPending()&&adjustmentRows.length===8,null,{timeout:15000});
   });

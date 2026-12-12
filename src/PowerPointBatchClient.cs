@@ -18,7 +18,7 @@ internal sealed class PowerPointBatchClient {
         this.gate=gate;this.executable=executable;this.timeoutMs=timeoutMs;this.idleMs=idleMs;
     }
 
-    internal void Convert(string batch,string input,string output,Action<byte[]> send){
+    internal void Convert(string batch,string input,string output,Action<byte[]> send,bool preview=false){
         if(worker!=null&&(batchId!=batch||worker.HasExited))Close();
         CancelIdle();
         if(worker==null){
@@ -27,7 +27,7 @@ internal sealed class PowerPointBatchClient {
         }
         bool keep=false;
         try {
-            worker.StandardInput.WriteLine(Field(input)+" "+Field(output));
+            worker.StandardInput.WriteLine(Field(input)+" "+Field(output)+(preview?" --preview":""));
             worker.StandardInput.Flush();
             string status=ReadStatus();
             if(status=="OK"){

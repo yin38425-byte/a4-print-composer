@@ -45,7 +45,13 @@ async function convertOffice(job){
   const headers={'X-Local-Token':'__SESSION_TOKEN__','Content-Type':'application/octet-stream'};
   const batch=presentationBatches.get(file);
   if(batch)headers['X-Layout-Batch']=batch;
-  const response=await fetch('./convert/'+ext,{method:'POST',headers,body:file.bytes,signal});
+  const body=file.bytes??await readDraftOriginal(file);
+  signal.throwIfAborted();
+  if(family==='ppt'&&typeof requestSlidePreview==='function'){
+    const id=requestSlidePreview(job);
+    if(id)headers['X-Layout-Preview']=id;
+  }
+  const response=await fetch('./convert/'+ext,{method:'POST',headers,body,signal});
   if(!response.ok)throw Error(await response.text());
   const bytes=await response.arrayBuffer();
   signal.throwIfAborted();
@@ -59,6 +65,16 @@ function rememberConverted(key,result){
     if(convertedByDigest.size<=12&&conversionCacheBytes<=conversionCacheLimit)break;
     convertedByDigest.delete(oldKey);conversionCacheBytes-=old.bytes.byteLength;
   }
+}
+function restoreOfficeResult(file,prepared){
+  const {ext,family}=officeType(file);
+  if(!family||!prepared.formatName||prepared.error)return;
+  const key=ext+':'+file.digest;
+  const value={bytes:prepared.bytes,skipped:prepared.skippedTrailingBlankPages||0};
+  const job={state:'ready',value};
+  job.promise=Promise.resolve(job);
+  officeJobs.set(file,job);
+  rememberConverted(key,value);
 }
 function finishOfficeJob(job,state,value){
   if(job.state==='cancelled')return;

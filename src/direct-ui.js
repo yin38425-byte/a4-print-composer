@@ -2,20 +2,25 @@ let preparedForAdjustment=null,adjustmentRows=[],sourceRows=[],draftScales={},dr
 let draftSegments=[];
 let redoHistory=[];
 let appliedLayout=null,appliedOrientation=null,appliedPageNumberMode=null,preparedInputCount=0;
+let inputFileOrder=[],appliedFileOrder=[];
 let draftRemovedFiles=new Set();
 let downloadPending=false;
 let latestManifestRows=null;
+let multiPageMode=false,selectionAnchor=null;
+const selectedPages=new Set();
 function scaleValue(map,sequence){return map[sequence]??100;}
 function scaleAxes(value){return typeof value==='number'?{x:value,y:value}:value;}
 function defaultScale(value){const s=scaleAxes(value);return s.x===100&&s.y===100;}
 function scaleText(value){const s=scaleAxes(value),format=n=>Number(n.toFixed(1));return s.x===s.y?format(s.x)+'%':'宽 '+format(s.x)+'% · 高 '+format(s.y)+'%';}
 function editorSettings(){return {layout:Number($('#layout').value),orientation:$('#orientation').value,pageNumbers:$('#page-number-mode').value};}
-function editorState(){return {scales:structuredClone(Object.fromEntries(Object.entries(draftScales).filter(([,v])=>!defaultScale(v)))),offsets:structuredClone(Object.fromEntries(Object.entries(draftOffsets).filter(([,p])=>p.x||p.y))),angles:structuredClone(Object.fromEntries(Object.entries(draftAngles).filter(([,v])=>v))),order:[...draftOrder],layers:[...draftLayerOrder],segments:structuredClone(draftSegments),removedFiles:[...draftRemovedFiles],settings:editorSettings()};}
+function editorState(){return {scales:structuredClone(Object.fromEntries(Object.entries(draftScales).filter(([,v])=>!defaultScale(v)))),offsets:structuredClone(Object.fromEntries(Object.entries(draftOffsets).filter(([,p])=>p.x||p.y))),angles:structuredClone(Object.fromEntries(Object.entries(draftAngles).filter(([,v])=>v))),order:[...draftOrder],layers:[...draftLayerOrder],segments:structuredClone(draftSegments),removedFiles:[...draftRemovedFiles],...(inputFileOrder.length?{fileOrder:[...inputFileOrder]}:{}),settings:editorSettings()};}
 function restoreEditorState(s){
   draftScales=structuredClone(s.scales);draftOffsets=structuredClone(s.offsets);draftAngles=structuredClone(s.angles||{});
   draftOrder=[...s.order];draftLayerOrder=[...(s.layers||s.order)];draftSegments=structuredClone(s.segments||[]);
-  const removed=s.removedFiles||[],filesChanged=JSON.stringify([...draftRemovedFiles])!==JSON.stringify(removed);
+  const removed=s.removedFiles||[],fileOrder=s.fileOrder||[];
+  const filesChanged=JSON.stringify([...draftRemovedFiles])!==JSON.stringify(removed)||inputFileOrder.join()!==fileOrder.join();
   draftRemovedFiles=new Set(removed);
+  inputFileOrder=[...fileOrder];
   if(s.settings){
     for(const [id,value] of [['layout',s.settings.layout],['orientation',s.settings.orientation],['page-number-mode',s.settings.pageNumbers]]){
       const field=$('#'+id);
@@ -33,12 +38,15 @@ function resetAdjustment(){
   if(typeof discardQueuedEdit==='function')discardQueuedEdit();
   if(typeof stopPrintWorker==='function')stopPrintWorker();
   latestManifestRows=null;
+  clearPageSelection();
+  appliedFileOrder=[];
   preparedForAdjustment=null;adjustmentRows=[];sourceRows=[];draftScales={};draftOffsets={};draftAngles={};draftOrder=[];draftLayerOrder=[];appliedState=null;selectedSource=null;dragState=null;undoHistory=[];
   redoHistory=[];draftRemovedFiles=new Set();downloadPending=false;appliedLayout=null;appliedOrientation=null;appliedPageNumberMode=null;preparedInputCount=0;disposeDirectPreview();$('#adjustment').hidden=true;
 }
 function adjustmentPending(){return !!appliedState&&changedState(editorState(),appliedState);}
 function fileListPending(){return !!preparedForAdjustment&&preparedInputCount!==inputs.length;}
-function layoutSettingsPending(){return !!preparedForAdjustment&&(fileListPending()||appliedLayout!==Number($('#layout').value)||appliedOrientation!==$('#orientation').value||appliedPageNumberMode!==$('#page-number-mode').value||(typeof segmentFormDirty!=='undefined'&&segmentFormDirty));}
+function fileOrderPending(){return !!preparedForAdjustment&&inputFileOrder.join()!==appliedFileOrder.join();}
+function layoutSettingsPending(ignoreFileOrder=false){return !!preparedForAdjustment&&((!ignoreFileOrder&&fileOrderPending())||fileListPending()||appliedLayout!==Number($('#layout').value)||appliedOrientation!==$('#orientation').value||appliedPageNumberMode!==$('#page-number-mode').value||(typeof segmentFormDirty!=='undefined'&&segmentFormDirty));}
 function activeSourceRows(){return sourceRows.filter(row=>!draftRemovedFiles.has(row.inputId));}
 function sourceAdjusted(id){const p=draftOffsets[id];return !defaultScale(scaleValue(draftScales,id))||!!(p&&(p.x||p.y))||!!draftAngles[id];}
 function syncAdjustmentControls(){
@@ -53,16 +61,57 @@ function syncAdjustmentControls(){
   $('#direct-redo').disabled=busy||settingsPending||!!dragState||!redoHistory.length;
   $('#direct-reset').disabled=busy||settingsPending||!!dragState||!row||!sourceAdjusted(selectedSource);
   $('#rotation-reset').disabled=busy||settingsPending||!!dragState||!row||!draftAngles[selectedSource];
-  const activeRows=activeSourceRows();
+  const activeRows=InvoicePrototype.orderByFile(activeSourceRows(),appliedFileOrder,row=>row.inputId);
   $('#direct-reset-all').disabled=busy||settingsPending||!!dragState||!(adjustmentRows.some(r=>sourceAdjusted(r.sequence))||draftOrder.length!==activeRows.length||draftOrder.some((id,i)=>id!==activeRows[i].sequence)||draftLayerOrder.some((id,i)=>id!==sourceRows[i].sequence));
   $('#direct-selected').textContent=row?row.file+' · 原第 '+row.sourcePage+' 页 · '+scaleText(scaleValue(draftScales,selectedSource))+' · '+(draftAngles[selectedSource]||0)+'°':'点击纸张上的内容';
   $('#direct-note').textContent=dragState?(dragState.kind==='resize'?'横拖改宽，竖拖改高；按住 Shift 保持当前比例，按 Esc 取消。':'拖动页面主体至目标页中央，松手交换；按住 Alt 只移动；按 Esc 取消。'):busy||exporting?'正在更新打印稿…':pending?'更新未完成，请点击“重试更新”。':'拖角自由调整宽高，对角固定；按住 Shift 等比例。拖页面可移动，拖到目标页中央后松手交换。';
   $('#direct-retry').hidden=!pending||busy||exporting||!!dragState;
+  if(multiPageMode){
+    const active=new Set(draftOrder);
+    for(const sequence of selectedPages)if(!active.has(sequence))selectedPages.delete(sequence);
+    if(!active.has(selectionAnchor))selectionAnchor=null;
+    if(!draftOrder.length)clearPageSelection();
+  }
+  $('#direct-multi').disabled=busy||settingsPending||!!dragState||!draftOrder.length;
+  $('#direct-multi').setAttribute('aria-pressed',String(multiPageMode));
+  $('#direct-bulk-actions').hidden=!multiPageMode;
+  $('#direct-bulk-delete').disabled=$('#direct-multi').disabled||!selectedPages.size;
+  const count='已选 '+selectedPages.size+' 页';
+  if($('#direct-bulk-count').textContent!==count)$('#direct-bulk-count').textContent=count;
   editorNodes.forEach((node,sequence)=>paintDirectSource(sequence));
   if(typeof syncConversionControls==='function')syncConversionControls();
   if(typeof queueDraftSave==='function'){paintDraft();queueDraftSave();}
 }
 function selectDirectSource(sequence){if(busy||dragState)return;selectedSource=sequence;syncAdjustmentControls();}
+function clearPageSelection(){multiPageMode=false;selectionAnchor=null;selectedPages.clear();}
+function enterMultiPageMode(){
+  multiPageMode=true;
+  if(draftOrder.includes(selectedSource)){
+    selectionAnchor=selectedSource;
+    selectedPages.add(selectedSource);
+  }
+  selectedSource=null;
+}
+function isMultiPageGesture(event){return multiPageMode||event.ctrlKey||event.metaKey||event.shiftKey;}
+function selectPageInBatch(sequence,event){
+  if(busy||dragState||layoutSettingsPending()||!draftOrder.includes(sequence))return;
+  if(!multiPageMode)enterMultiPageMode();
+  if(event.shiftKey&&selectionAnchor!==null){
+    if(!event.ctrlKey&&!event.metaKey)selectedPages.clear();
+    const first=draftOrder.indexOf(selectionAnchor),last=draftOrder.indexOf(sequence);
+    for(const id of draftOrder.slice(Math.min(first,last),Math.max(first,last)+1))selectedPages.add(id);
+  }else{
+    if(selectedPages.has(sequence))selectedPages.delete(sequence);else selectedPages.add(sequence);
+    selectionAnchor=sequence;
+  }
+  syncAdjustmentControls();
+}
+$('#direct-multi').onclick=()=>{
+  if($('#direct-multi').disabled)return;
+  if(multiPageMode)clearPageSelection();else enterMultiPageMode();
+  syncAdjustmentControls();
+};
+$('#direct-bulk-delete').onclick=()=>deleteDirectPages(selectedPages);
 function effectiveSegments(count,rules=draftSegments){
   if(count===sourceRows.length&&!draftRemovedFiles.size)return rules;
   return usableSegments(count,rules,Number($('#layout').value),$('#orientation').value);
@@ -130,7 +179,7 @@ function removeInputFile(file){return removeInputFiles([file]);}
 async function removeInputFiles(files){
   if(busy||dragState||!files.length)return;
   if(typeof cancelInputConversion==='function')for(const file of files)cancelInputConversion(file);
-  if(!preparedForAdjustment){inputs=inputs.filter(file=>!files.includes(file));show();return;}
+  if(!preparedForAdjustment){inputs=inputs.filter(file=>!files.includes(file));if(!inputs.length)inputFileOrder=[];show();return;}
   const before=editorState(),committed=new Set(inputs.slice(0,preparedInputCount));
   for(const file of files)if(committed.has(file))draftRemovedFiles.add(file.id);
   inputs=inputs.filter(file=>committed.has(file)||!files.includes(file));
@@ -140,13 +189,18 @@ async function removeInputFiles(files){
   show(true);applyOrder();
   return commitEditorChange(before);
 }
-async function deleteDirectSource(sequence){
+function deleteDirectSource(sequence){return deleteDirectPages(new Set([sequence]));}
+async function deleteDirectPages(sequences){
   if(busy||dragState||layoutSettingsPending())return;
-  const index=draftOrder.indexOf(sequence);if(index<0)return;
-  const before=editorState();draftOrder.splice(index,1);
+  const index=draftOrder.findIndex(id=>sequences.has(id));if(index<0)return;
+  const before=editorState(),batch=multiPageMode;
+  draftOrder=draftOrder.filter(id=>!sequences.has(id));
+  clearPageSelection();
   selectedSource=draftOrder[Math.min(index,draftOrder.length-1)]??null;
   applyOrder();
-  if(selectedSource!==null)editorNodes.get(selectedSource)?.clip.focus({preventScroll:true});
+  const target=editorNodes.get(selectedSource)?.clip;
+  if(target)target.focus({preventScroll:true});
+  else if(batch&&draftOrder.length)$('#direct-multi').focus({preventScroll:true});
   const result=await commitEditorChange(before);
   if(!draftOrder.length)$('#direct-undo').focus({preventScroll:true});
   return result;
@@ -160,12 +214,16 @@ function keyboardSwap(event,row){
   event.preventDefault();const i=draftOrder.indexOf(row.sequence),j=i+(['ArrowLeft','ArrowUp'].includes(event.key)?-1:1);
   if(j<0||j>=draftOrder.length)return;const before=editorState();selectedSource=row.sequence;swapSources(row.sequence,draftOrder[j]);commitEditorChange(before);
 }
-$('#direct-undo').onclick=()=>{if(busy||dragState||!undoHistory.length)return;redoHistory.push(editorState());restoreEditorState(undoHistory.pop());applyOrder();return updateAfterEdit();};
-$('#direct-redo').onclick=()=>{if(busy||dragState||!redoHistory.length)return;undoHistory.push(editorState());restoreEditorState(redoHistory.pop());applyOrder();return updateAfterEdit();};
+function restoreEditFromHistory(state){restoreEditorState(state);appliedFileOrder=[...inputFileOrder];applyOrder();return updateAfterEdit();}
+$('#direct-undo').onclick=()=>{if(busy||dragState||!undoHistory.length)return;redoHistory.push(editorState());return restoreEditFromHistory(undoHistory.pop());};
+$('#direct-redo').onclick=()=>{if(busy||dragState||!redoHistory.length)return;undoHistory.push(editorState());return restoreEditFromHistory(redoHistory.pop());};
 $('#direct-reset').onclick=()=>{if(busy||dragState||selectedSource===null)return;const before=editorState();delete draftScales[selectedSource];delete draftOffsets[selectedSource];delete draftAngles[selectedSource];return commitEditorChange(before);};
 $('#rotation-reset').onclick=()=>{if(busy||dragState||selectedSource===null)return;const before=editorState();delete draftAngles[selectedSource];return commitEditorChange(before);};
-$('#direct-reset-all').onclick=()=>{if(busy||dragState)return;const before=editorState();draftScales={};draftOffsets={};draftAngles={};draftOrder=activeSourceRows().map(r=>r.sequence);draftLayerOrder=sourceRows.map(r=>r.sequence);applyOrder();return commitEditorChange(before);};
+$('#direct-reset-all').onclick=()=>{if(busy||dragState)return;const before=editorState();draftScales={};draftOffsets={};draftAngles={};draftOrder=InvoicePrototype.orderByFile(activeSourceRows(),appliedFileOrder,row=>row.inputId).map(r=>r.sequence);draftLayerOrder=sourceRows.map(r=>r.sequence);applyOrder();return commitEditorChange(before);};
 if(typeof window!=='undefined')window.addEventListener('keydown',event=>{
+  if(!event.defaultPrevented&&event.key==='Escape'&&multiPageMode&&!dragState){
+    event.preventDefault();clearPageSelection();syncAdjustmentControls();return;
+  }
   if(event.defaultPrevented||event.isComposing||event.altKey||(!event.ctrlKey&&!event.metaKey)||event.target?.closest?.('input,textarea,select,[contenteditable]'))return;
   const key=event.key.toLowerCase(),button=key==='z'?(event.shiftKey?'#direct-redo':'#direct-undo'):key==='y'?'#direct-redo':null;
   if(button&&!$(button).disabled){event.preventDefault();$(button).click();}
@@ -215,13 +273,20 @@ function renderPrintDownloads(r,prepared,snapshot){
   downloadPending=true;
   latestManifestRows=r.manifest;$('#manifest-details').hidden=false;renderOpenManifest();return pages;
 }
-async function generatePrint(adjusting,retryFailed=false,readyOnly=false){
+async function generatePrint(adjusting,retryFailed=false,readyOnly=false,reorderHistory=null){
   if(busy||dragState||(!adjusting&&!inputs.length)||(adjusting&&!preparedForAdjustment))return;
   const appending=adjusting&&fileListPending();
   const retryInputs=adjusting&&retryFailed?preparedForAdjustment.flatMap(file=>file.retryInput&&!draftRemovedFiles.has(file.id)&&(!readyOnly||inputTaskState(file.retryInput)==='ready')?[file.retryInput]:[]):[];
   const retrying=new Set(retryInputs.map(file=>file.id));
   const adding=appending||retryInputs.length>0;
-  const fitAfterGeneration=!adjusting||layoutSettingsPending();
+  const reordered=adjusting&&fileOrderPending();
+  const beforeReorder=reordered?(reorderHistory||editorState()):null;
+  if(beforeReorder)beforeReorder.fileOrder=[...appliedFileOrder];
+  const finishFileOrder=()=>{
+    if(beforeReorder){undoHistory.push(beforeReorder);redoHistory=[];}
+    appliedFileOrder=[...inputFileOrder];
+  };
+  const fitAfterGeneration=!adjusting||layoutSettingsPending(true);
   const previous=typeof discardQueuedEdit==='function'?discardQueuedEdit():null;
   if(!adjusting)clearOutput();setBusy(true);status(adjusting?'正在更新打印稿…':'正在本地排版…');
   if(!adjusting)uploadNotice('正在处理文档，请稍候','','progress');
@@ -236,18 +301,25 @@ async function generatePrint(adjusting,retryFailed=false,readyOnly=false){
     if(!adjusting||adding)uploadNotice('正在生成打印稿，请稍候','','progress');
     if(adjusting&&!draftOrder.length&&(!adding||prepared.every(file=>file.error||preparedForAdjustment.includes(file)))){
       clearPrintDownloads();
+      finishFileOrder();
       adjustmentRows=[];rebuildDirectPapers([]);appliedState=editorState();
       appliedLayout=Number($('#layout').value);appliedOrientation=$('#orientation').value;appliedPageNumberMode=$('#page-number-mode').value;
       if(adding){preparedForAdjustment=prepared;preparedInputCount=inputs.length;}
       uploadIssues(prepared.filter(file=>file.error&&!draftRemovedFiles.has(file.id)).map(file=>({file:file.name,reason:file.error})));
       status('已完成','success');return;
     }
+    // Pending files were already in this batch. A failed file explicitly retried
+    // still goes at the end unless the user set a whole-file order.
+    const failedIds=new Set(adding?preparedForAdjustment.filter(file=>file.retryInput&&!file.deferred).map(file=>file.id):[]);
+    const defaultAppendOrder=adding?inputs.filter(file=>!failedIds.has(file.id)).map(file=>file.id):undefined;
     const options={
       scales:draftScales,offsets:draftOffsets,angles:draftAngles,
       order:adjusting?draftOrder:undefined,
       segments:adding?draftSegments:adjusting?effectiveSegments(draftOrder.length):draftSegments,
       orientation:$('#orientation').value,layerOrder:adjusting?draftLayerOrder:undefined,
       includePreview:!adjusting||adding,appendRemaining:adding?sourceRows.length+1:false,clampOffsets:false,
+      fileOrder:!adjusting||reordered?inputFileOrder:undefined,
+      appendFileOrder:adding&&inputFileOrder.length?inputFileOrder:defaultAppendOrder,
       pageNumberMode:$('#page-number-mode').value,removedInputIds:draftRemovedFiles
     };
     const layout=Number($('#layout').value);
@@ -265,17 +337,23 @@ async function generatePrint(adjusting,retryFailed=false,readyOnly=false){
         draftOrder=r.manifest.map(row=>row.sequence);
         draftLayerOrder=[...draftLayerOrder,...addedIds];
         adjustmentRows=r.manifest;
-        for(const history of [undoHistory,redoHistory])
-          for(const state of history){state.order.push(...addedIds);state.layers.push(...addedIds);}
+        finishFileOrder();
+        const sourceFiles=new Map(sourceRows.map(row=>[row.sequence,row.inputId]));
+        for(const history of [undoHistory,redoHistory])for(const state of history){
+          InvoicePrototype.insertAddedPages(state.order,addedIds,state.fileOrder?.length?state.fileOrder:defaultAppendOrder,id=>sourceFiles.get(id));
+          state.layers.push(...addedIds);
+        }
       });
     }else if(!adjusting){
       draftLayerOrder=r.manifest.map(row=>row.sequence);
       await renderDirectPreview(r.previewBytes,r.manifest);
     }
+    if(!adding)finishFileOrder();
     renderPrintDownloads(r,prepared.filter(file=>!draftRemovedFiles.has(file.id)));
     preparedForAdjustment=prepared;preparedInputCount=inputs.length;
     adjustmentRows=r.manifest;draftOrder=r.manifest.map(row=>row.sequence);
     if(!adjusting)sourceRows=[...r.manifest];
+    if(reordered&&!adding)rebuildDirectPapers(adjustmentRows);
     appliedState=editorState();
     appliedLayout=Number($('#layout').value);appliedOrientation=$('#orientation').value;appliedPageNumberMode=$('#page-number-mode').value;
     editorNodes.forEach((_,sequence)=>paintDirectSource(sequence));

@@ -1,7 +1,8 @@
 const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),path=require('path');
 const fields=new Map(),$=s=>{if(!fields.has(s))fields.set(s,{value:'',hidden:true});return fields.get(s);};
-const context=vm.createContext({console,$,crypto:require('crypto').webcrypto});
-vm.runInContext(`let busy=false,inputs=[],lastError='',cleared=0;function status(s){lastError=s}function uploadNotice(t='',d=''){lastError=t+d}function setBusy(v){busy=v}function show(){cleared++}`,context);
+const core=require('./layout-core');
+const context=vm.createContext({console,$,crypto:require('crypto').webcrypto,InvoicePrototype:core});
+vm.runInContext(`let busy=false,inputs=[],inputFileOrder=[],lastError='',cleared=0;function status(s){lastError=s}function uploadNotice(t='',d=''){lastError=t+d}function setBusy(v){busy=v}function show(){cleared++}`,context);
 vm.runInContext(fs.readFileSync(path.join(__dirname,'file-import.js'),'utf8'),context);
 const file=(name,size=1,content=name)=>({name,size,arrayBuffer:async()=>new TextEncoder().encode(content).buffer});
 const run=s=>vm.runInContext(s,context),load=async batch=>{context.batch=batch;return run('loadFiles(batch)')};
@@ -22,7 +23,9 @@ const choice=async keep=>{for(let i=0;i<200&&!run('duplicateDecision');i++)await
  await load(Array.from({length:6},(_,i)=>file('size-'+i+'.pdf',100*1024*1024)));
  assert.equal(run('inputs.filter(f=>f.name.startsWith("size-")).length'),4);
  assert.match(run('lastError'),/512 MB/);
- const P=require('pdf-lib'),core=require('./layout-core');const d=await P.PDFDocument.create();d.addPage().drawText('original');const bytes=await d.save();
+ const P=require('pdf-lib');const d=await P.PDFDocument.create();d.addPage().drawText('original');const bytes=await d.save();
  const kept=await core.arrange(P,[{name:'a.pdf',bytes,duplicateChecked:true},{name:'copy.pdf',bytes,duplicateChecked:true}]);assert.equal(kept.manifest.length,2);assert.equal(kept.rejected.length,0);
+ const later=await core.arrange(P,[1,3,2].map(id=>({id,name:id+'.pdf',bytes,duplicateChecked:true})),2,{order:[1,2],appendRemaining:3,layerOrder:[1,2],appendFileOrder:[1,2,3]});
+ assert.deepEqual(later.manifest.map(row=>row.inputId),[1,2,3],'a late conversion goes into its requested position');
  console.log('PASS: content-based duplicate choices, same-batch duplicates, renamed duplicates, preserved output, limits, kept duplicates exported');
 })().catch(e=>{console.error(e);process.exitCode=1});

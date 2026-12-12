@@ -19,6 +19,7 @@ function attachConversionRow(li,file){
   paintConversionRow(file);
 }
 function syncConversionControls(){
+  if(typeof syncSlidePreview==='function')syncSlidePreview();
   const retries=new Set(preparedForAdjustment?.filter(item=>item.retryInput).map(item=>item.retryInput));
   const pending=new Set(inputs.slice(preparedInputCount));
   const candidates=visibleInputs().filter(file=>pending.has(file)||retries.has(file));

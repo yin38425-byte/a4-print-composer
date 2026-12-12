@@ -126,6 +126,36 @@ const server=http.createServer((req,res)=>{
     await partial.close();
     console.log('PASS: ready-only print while Word is pending, cancel and retry one file, append without restoring a deleted page');
 
+    const inOrder=await browser.newPage({acceptDownloads:true});
+    let releaseConversion;
+    const deferred=new Promise(resolve=>{releaseConversion=resolve;});
+    await inOrder.route('**/convert/docx',async route=>{
+      await deferred;
+      await route.fulfill({status:200,contentType:'application/pdf',body:converted});
+    });
+    await inOrder.goto(url);
+    await inOrder.locator('#files').setInputFiles([
+      {name:'first.docx',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        buffer:fs.readFileSync(path.resolve(__dirname,'../src/qa/mixed-chinese.docx'))},
+      {name:'second.pdf',mimeType:'application/pdf',buffer:original}
+    ]);
+    await inOrder.getByRole('button',{name:'先排已就绪文件'}).click();
+    await inOrder.waitForFunction(()=>!busy&&adjustmentRows.length===4);
+    await inOrder.evaluate(()=>deleteDirectSource(1));
+    await inOrder.waitForFunction(()=>!editExportPending()&&!adjustmentPending());
+    releaseConversion();
+    await inOrder.waitForFunction(()=>$('#build span').textContent==='更新打印稿');
+    await inOrder.locator('#build').click();
+    await inOrder.waitForFunction(()=>!busy&&adjustmentRows.length===4);
+    assert.deepEqual(await inOrder.evaluate(()=>[...draftOrder]),[5,2,3,4]);
+    await inOrder.locator('#direct-undo').click();
+    await inOrder.waitForFunction(()=>!editExportPending()&&!adjustmentPending());
+    assert.deepEqual(await inOrder.evaluate(()=>[...draftOrder]),[5,1,2,3,4]);
+    const [orderedDownload]=await Promise.all([inOrder.waitForEvent('download'),inOrder.locator('#downloads a.primary').click()]);
+    assert.equal((await PDFDocument.load(fs.readFileSync(await orderedDownload.path()))).getPageCount(),3);
+    await inOrder.close();
+    console.log('PASS: deferred import follows file order and preserves the existing page deletion and undo');
+
     const fast=await browser.newPage({acceptDownloads:true});
     const workerUrls=[];
     fast.on('worker',worker=>workerUrls.push(worker.url()));
@@ -165,6 +195,135 @@ const server=http.createServer((req,res)=>{
     assert.equal((await PDFDocument.load(fs.readFileSync(await latest.path()))).getPageCount(),2);
     await fast.close();
     console.log('PASS: actual Worker, edits keep responding, stale export discarded, only latest revision downloadable');
+
+    const batch=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true});
+    const pageFor=id=>batch.locator('.source-clip[data-source-id="'+id+'"]');
+    const settled=()=>batch.waitForFunction(()=>!busy&&!editExportPending()&&!adjustmentPending());
+    await batch.goto(url);
+    await batch.locator('#files').setInputFiles({name:'selection.pdf',mimeType:'application/pdf',buffer:original});
+    await batch.locator('#build').click();
+    await batch.waitForFunction(()=>!busy&&sourceRows.length===4);
+    await pageFor(1).press('Alt+ArrowRight');await settled();
+    await batch.locator('#direct-multi').click();
+    await pageFor(1).click();
+    await pageFor(2).click();
+    await pageFor(3).click({modifiers:['Shift']});
+    assert.deepEqual(await batch.evaluate(()=>[...selectedPages]),[2,1,3],'range follows current layout across A4 sheets');
+    await pageFor(1).click({modifiers:['Control']});
+    assert.equal(await batch.locator('#direct-bulk-count').textContent(),'已选 2 页');
+    await batch.setViewportSize({width:390,height:850});
+    assert.ok(await batch.locator('#direct-bulk-delete').evaluate(button=>button.getBoundingClientRect().right<=innerWidth));
+    await batch.setViewportSize({width:1440,height:900});
+    await batch.locator('#direct-bulk-delete').click();await settled();
+    assert.deepEqual(await batch.evaluate(()=>draftOrder),[1,4]);
+    const [batchPdf]=await Promise.all([batch.waitForEvent('download'),batch.locator('#downloads a.primary').click()]);
+    assert.equal((await PDFDocument.load(fs.readFileSync(await batchPdf.path()))).getPageCount(),1);
+    await batch.locator('#direct-undo').click();await settled();
+    assert.deepEqual(await batch.evaluate(()=>draftOrder),[2,1,3,4]);
+    await batch.locator('#direct-redo').click();await settled();
+    assert.deepEqual(await batch.evaluate(()=>draftOrder),[1,4]);
+    await pageFor(4).click({modifiers:['Control']});
+    assert.equal(await batch.locator('#direct-multi').getAttribute('aria-pressed'),'true');
+    await batch.keyboard.press('Escape');
+    assert.equal(await batch.locator('#direct-multi').getAttribute('aria-pressed'),'false');
+    await batch.close();
+
+    const large=await browser.newPage({viewport:{width:1440,height:900}});
+    const largeInput=await PDFDocument.create();
+    for(let i=0;i<300;i++)largeInput.addPage([320,180]).drawRectangle({x:5+i%50,y:10,width:20,height:20});
+    await large.goto(url);
+    await large.locator('#files').setInputFiles({name:'300.pdf',mimeType:'application/pdf',buffer:Buffer.from(await largeInput.save())});
+    await large.locator('#build').click();
+    await large.waitForFunction(()=>!busy&&adjustmentRows.length===300);
+    const start=large.locator('.source-clip[data-source-id="1"]'),end=large.locator('.source-clip[data-source-id="300"]');
+    await start.click();
+    await large.locator('.editable-paper').last().scrollIntoViewIfNeeded();
+    await end.click({modifiers:['Shift']});
+    assert.equal(await large.locator('#direct-bulk-count').textContent(),'已选 300 页');
+    await large.keyboard.press('Delete');
+    await large.waitForFunction(()=>!editExportPending()&&!adjustmentPending()&&draftOrder.length===0);
+    assert.equal(await large.locator('#downloads a.primary').count(),0);
+    await large.locator('#direct-undo').click();
+    await large.waitForFunction(()=>!editExportPending()&&!adjustmentPending()&&draftOrder.length===300);
+    await large.close();
+    console.log('PASS: toolbar, Ctrl and Shift range, virtualized 300-page selection, one batch delete and undo, regenerated PDF');
+
+    const files=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true});
+    const list=()=>files.locator('#list li').evaluateAll(rows=>rows.map(row=>row.querySelector('.file-name').textContent));
+    const stable=()=>files.waitForFunction(()=>!busy&&!editExportPending()&&!adjustmentPending());
+    await files.goto(url);
+    await files.locator('#files').setInputFiles([
+      {name:'first.pdf',mimeType:'application/pdf',buffer:original},
+      {name:'second.pdf',mimeType:'application/pdf',buffer:converted}
+    ]);
+    await files.getByRole('button',{name:'调整 second.pdf 的顺序'}).press('ArrowUp');
+    assert.deepEqual(await list(),['second.pdf','first.pdf']);
+    await files.locator('#build').click();
+    await files.waitForFunction(()=>!busy&&adjustmentRows.length===5);
+    assert.deepEqual(await files.evaluate(()=>draftOrder),[5,1,2,3,4]);
+    await files.evaluate(async()=>{
+      const previous=editorState();draftAngles[1]=90;draftScales[1]={x:120,y:95};draftOffsets[1]={x:5,y:8};
+      await commitEditorChange(previous);await deleteDirectSource(2);
+    });
+    await files.getByRole('button',{name:'调整 first.pdf 的顺序'}).dragTo(files.locator('#list li').first(),{targetPosition:{x:40,y:4}});
+    assert.deepEqual(await list(),['first.pdf','second.pdf']);
+    assert.deepEqual(await files.evaluate(()=>draftOrder),[5,1,3,4],'drag leaves the printed preview in place until Update');
+    assert.equal(await files.locator('#build span').textContent(),'更新打印稿');
+    await files.locator('#build').click();await stable();
+    assert.deepEqual(await files.evaluate(()=>draftOrder),[1,3,4,5]);
+    assert.deepEqual(await files.evaluate(()=>({angle:draftAngles[1],scale:draftScales[1],offset:draftOffsets[1]})),{angle:90,scale:{x:120,y:95},offset:{x:5,y:8}});
+    const [reorderedPdf]=await Promise.all([files.waitForEvent('download'),files.locator('#downloads a.primary').click()]);
+    assert.equal((await PDFDocument.load(fs.readFileSync(await reorderedPdf.path()))).getPageCount(),2);
+    await files.locator('#direct-undo').click();await stable();
+    assert.deepEqual(await files.evaluate(()=>draftOrder),[5,1,3,4]);
+    assert.deepEqual(await list(),['second.pdf','first.pdf']);
+    await files.close();
+    console.log('PASS: keyboard and file drag order, explicit update, retained edits, PDF download, and undo');
+    const slides=await PDFDocument.create();
+    for(let i=0;i<8;i++)slides.addPage([400,300]).drawText('Preview '+(i+1));
+    const previewData=Buffer.from(await slides.save());
+    for(let i=8;i<80;i++)slides.addPage([400,300]);
+    const fullData=Buffer.from(await slides.save());
+    for(const mode of ['finish','cancel','unavailable']){
+      const tab=await browser.newPage({acceptDownloads:true});
+      const faults=[];
+      tab.on('pageerror',e=>faults.push(e.message));
+      const gate=Promise.withResolvers();
+      let ticket;
+      await tab.route('**/conversion-cache/**',r=>r.fulfill({status:204}));
+      await tab.route('**/convert/pptx',async r=>{
+        ticket=r.request().headers()['x-layout-preview'];
+        await gate.promise;
+        await r.fulfill({status:200,contentType:'application/pdf',body:fullData});
+      });
+      await tab.route('**/slide-preview/*',r=>r.fulfill(mode==='unavailable'?{status:404}:
+        {status:200,contentType:'application/pdf',body:previewData}));
+      await tab.goto(url);
+      const seen=tab.waitForResponse(r=>r.url().includes('/slide-preview/'));
+      await tab.locator('#files').setInputFiles({name:'long.pptx',mimeType:'application/octet-stream',buffer:Buffer.from('test')});
+      const response=await seen;
+      assert.match(ticket,/^[a-f0-9]{32}$/);
+      assert.equal(response.url().split('/').at(-1),ticket);
+      if(mode!=='unavailable')await tab.locator('.early-slides canvas').nth(7).waitFor();
+      assert.equal(await tab.locator('.source-clip,#downloads a').count(),0);
+      if(mode==='cancel'){
+        await tab.getByRole('button',{name:'取消 long.pptx'}).click();
+        gate.resolve();
+        await tab.waitForFunction(()=>inputTaskState(inputs[0])==='cancelled');
+        assert.equal(await tab.locator('.early-slides,#downloads a').count(),0);
+        assert.equal(await tab.locator('#empty').isVisible(),true);
+      }else{
+        await tab.locator('#build').click();
+        gate.resolve();
+        await tab.waitForFunction(()=>!busy&&adjustmentRows.length===80);
+        assert.equal(await tab.locator('.early-slides').count(),0);
+        const [file]=await Promise.all([tab.waitForEvent('download'),tab.locator('#downloads a.primary').click()]);
+        assert.equal((await PDFDocument.load(fs.readFileSync(await file.path()))).getPageCount(),40);
+      }
+      assert.deepEqual(faults,[]);
+      await tab.close();
+    }
+    console.log('PASS: eight read-only pages, full export, cancellation and preview fallback');
   }finally{
     await browser?.close();
     if(server.listening)await new Promise(resolve=>server.close(resolve));

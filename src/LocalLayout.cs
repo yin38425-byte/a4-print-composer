@@ -15,6 +15,7 @@ public static class LocalLayout {
     static ConversionDiskCache conversionCache;
     static PowerPointBatchClient powerPointBatch;
     static DraftStore drafts;
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string,string> previews=new System.Collections.Concurrent.ConcurrentDictionary<string,string>();
     static volatile bool running=true;
     // Each Office family has its own COM server. Keep conversions within one
     // family serialized while allowing mixed Word/Excel/PowerPoint batches.
@@ -162,6 +163,19 @@ public static class LocalLayout {
             if(req[1]==draftPath||req[1].StartsWith(draftPath+"/",StringComparison.Ordinal)){
                 HandleDraft(s,req[0],req[1].Substring(draftPath.Length),fields);return;
             }
+            var previewPrefix="/"+token+"/slide-preview/";
+            if(req[0]=="GET"&&req[1].StartsWith(previewPrefix,StringComparison.Ordinal)){
+                string path;
+                if(previews.TryGetValue(req[1].Substring(previewPrefix.Length),out path)){
+                    byte[] data=null;
+                    try{
+                        var file=new FileInfo(path);
+                        if(file.Exists&&file.Length>0&&file.Length<=MaxBytes)data=File.ReadAllBytes(path);
+                    }catch(IOException){}
+                    if(data!=null){Reply(s,200,"application/pdf",data);return;}
+                }
+                Reply(s,204,"application/pdf",new byte[0]);return;
+            }
             var cachePrefix="/"+token+"/conversion-cache/";
             if(req[0]=="GET"&&req[1].StartsWith(cachePrefix,StringComparison.Ordinal)){
                 var parts=req[1].Substring(cachePrefix.Length).Split('/');
@@ -201,12 +215,19 @@ public static class LocalLayout {
                         conversionCache.Write(key,pdf);
                         Reply(s,200,"application/pdf",pdf);
                     };
-                    string batch;
-                    if(powerPointBatch!=null&&engine=="PowerPoint.Application"&&fields.TryGetValue("X-Layout-Batch",out batch)&&System.Text.RegularExpressions.Regex.IsMatch(batch,@"\A[a-f0-9]{32}\z"))
-                        powerPointBatch.Convert(batch,input,output,send);
-                    else {
-                        if(conversionLock==slideConversionLock&&powerPointBatch!=null)powerPointBatch.Close();
-                        ConvertDocument(input,output,engine,send);
+                    string batch,previewId=null;
+                    bool preview=engine=="PowerPoint.Application"&&fields.TryGetValue("X-Layout-Preview",out previewId)&&
+                        System.Text.RegularExpressions.Regex.IsMatch(previewId,@"\A[a-f0-9]{32}\z")&&previews.TryAdd(previewId,output+".preview.pdf");
+                    try{
+                        if(powerPointBatch!=null&&engine=="PowerPoint.Application"&&fields.TryGetValue("X-Layout-Batch",out batch)&&System.Text.RegularExpressions.Regex.IsMatch(batch,@"\A[a-f0-9]{32}\z"))
+                            powerPointBatch.Convert(batch,input,output,send,preview);
+                        else {
+                            if(conversionLock==slideConversionLock&&powerPointBatch!=null)powerPointBatch.Close();
+                            ConvertDocument(input,output,engine,send,preview);
+                        }
+                    }finally{
+                        string ignored;
+                        if(preview)previews.TryRemove(previewId,out ignored);
                     }
                 }finally{Monitor.Exit(conversionLock);}
             }finally{try{Directory.Delete(job,true);}catch{}}
@@ -260,8 +281,9 @@ public static class LocalLayout {
             throw new IOException("草稿文件大小超出限制");
         return length;
     }
-    static void ConvertDocument(string input,string output,string engine,Action<byte[]> onReady) {
+    static void ConvertDocument(string input,string output,string engine,Action<byte[]> onReady,bool preview) {
             var info=new ProcessStartInfo(Path.Combine(root,"OfficeConvert.exe"),"\""+input+"\" \""+output+"\" "+engine) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardError=true,RedirectStandardOutput=true};
+            if(preview)info.Arguments+=" --preview";
             using(var process=Process.Start(info)) {
                 var errors=new StringBuilder();
                 process.ErrorDataReceived+=(sender,e)=>{if(e.Data!=null)lock(errors){if(errors.Length<8192)errors.AppendLine(e.Data);}};

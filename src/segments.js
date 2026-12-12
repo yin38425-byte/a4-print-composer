@@ -83,10 +83,11 @@ async function generateWithSegmentForm({readyOnly=false}={}){
   try{next=readSegmentForm();}
   catch(e){$('#segment-message').textContent=e.message;return;}
   if(preparedForAdjustment){
-    const settingsChanged=JSON.stringify(next)!==JSON.stringify(draftSegments)||layoutSettingsPending();
+    const reordered=fileOrderPending();
+    const settingsChanged=JSON.stringify(next)!==JSON.stringify(draftSegments)||layoutSettingsPending(true);
     if(!settingsChanged){
       const retry=preparedForAdjustment.some(file=>file.retryInput&&!draftRemovedFiles.has(file.id));
-      if(retry)await generatePrint(true,true,readyOnly);
+      if(retry||reordered)await generatePrint(true,true,readyOnly);
       else if(adjustmentPending()){
         const pending=typeof flushEditExport==='function'?flushEditExport():null;
         if(pending)await pending;else await generatePrint(true);
@@ -101,8 +102,8 @@ async function generateWithSegmentForm({readyOnly=false}={}){
     const changed=plan.findIndex((placement,i)=>['outputPage','slot','perPage','orientation'].some(key=>placement[key]!==adjustmentRows[i][key]));
     if(changed>=0)for(const id of draftOrder.slice(changed)){delete draftScales[id];delete draftOffsets[id];delete draftAngles[id];}
     draftSegments=next;applyOrder();renderSegmentForm();
-    if(changedState(before,editorState())){undoHistory.push(before);redoHistory=[];}
-    await generatePrint(true,true,readyOnly);
+    if(!reordered&&changedState(before,editorState())){undoHistory.push(before);redoHistory=[];}
+    await generatePrint(true,true,readyOnly,reordered?before:null);
     return;
   }
   draftSegments=next;renderSegmentForm();

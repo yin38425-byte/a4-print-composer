@@ -1,5 +1,57 @@
 let duplicateDecision=null,nextInputId=1;
-function visibleInputs(){return inputs.filter(file=>typeof draftRemovedFiles==='undefined'||!draftRemovedFiles.has(file.id));}
+let draggedFileId=null;
+function visibleInputs(){
+  const files=inputs.filter(file=>typeof draftRemovedFiles==='undefined'||!draftRemovedFiles.has(file.id));
+  return InvoicePrototype.orderByFile(files,inputFileOrder,file=>file.id);
+}
+function moveInputFile(id,targetId,after){
+  if(busy||dragState||id===targetId)return;
+  const files=visibleInputs(),from=files.findIndex(file=>file.id===id);
+  if(from<0||!files.some(file=>file.id===targetId))return;
+  const [file]=files.splice(from,1);
+  const position=files.findIndex(item=>item.id===targetId)+(after?1:0);
+  if(position===from)return;
+  files.splice(position,0,file);
+  inputFileOrder=files.map(item=>item.id);
+  show(true);
+  status(file.name+' 已移到第 '+(position+1)+' 个');
+  $('#list').querySelector('[data-file-id="'+id+'"] .file-order-handle')?.focus({preventScroll:true});
+}
+function attachFileOrderHandle(row,file,fileCount){
+  if(fileCount<2)return;
+  row.dataset.fileId=file.id;
+  const handle=document.createElement('button');
+  handle.type='button';handle.className='file-order-handle';handle.draggable=true;
+  handle.textContent='⠿';handle.setAttribute('aria-label','调整 '+file.name+' 的顺序');
+  handle.title='拖动调整文件顺序，或按上、下方向键';
+  handle.onkeydown=event=>{
+    if(!['ArrowUp','ArrowDown'].includes(event.key)||busy||dragState)return;
+    event.preventDefault();
+    const files=visibleInputs(),i=files.findIndex(item=>item.id===file.id),after=event.key==='ArrowDown';
+    const neighbor=files[i+(after?1:-1)];if(neighbor)moveInputFile(file.id,neighbor.id,after);
+  };
+  handle.ondragstart=event=>{
+    if(busy||dragState){event.preventDefault();return;}
+    draggedFileId=file.id;event.dataTransfer.effectAllowed='move';event.dataTransfer.setData('text/plain',String(file.id));
+    event.dataTransfer.setDragImage(row,handle.offsetWidth/2,handle.offsetHeight/2);
+  };
+  handle.ondragend=()=>{
+    draggedFileId=null;
+    for(const item of $('#list').querySelectorAll('[data-file-drop]'))delete item.dataset.fileDrop;
+  };
+  const afterPointer=event=>{const rect=row.getBoundingClientRect();return event.clientY>=rect.top+rect.height/2;};
+  row.ondragover=event=>{
+    if(draggedFileId===null||draggedFileId===file.id||busy)return;
+    event.preventDefault();event.dataTransfer.dropEffect='move';row.dataset.fileDrop=afterPointer(event)?'after':'before';
+  };
+  row.ondragleave=event=>{if(!row.contains(event.relatedTarget))delete row.dataset.fileDrop;};
+  row.ondrop=event=>{
+    if(draggedFileId===null||busy)return;
+    event.preventDefault();const id=draggedFileId;draggedFileId=null;delete row.dataset.fileDrop;
+    moveInputFile(id,file.id,afterPointer(event));
+  };
+  row.prepend(handle);
+}
 function askDuplicate(file,original){
   uploadNotice();
   $('#duplicate-message').textContent='「'+file.name+'」与已添加的「'+original.name+'」内容相同。';

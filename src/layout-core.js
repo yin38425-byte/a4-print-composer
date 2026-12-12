@@ -1,6 +1,9 @@
 /* PROTOTYPE: Can a fixed, local workflow handle mixed files without per-order support? */
 (function(root){
   const MAX_SOURCE_PAGES=300,MAX_OUTPUT_SHEETS=Math.ceil(MAX_SOURCE_PAGES/2);
+  // The dedicated print worker can process one request without yielding to UI timers.
+  // Keep pdf-lib's cooperative defaults when arranging on the main thread.
+  const inPrintWorker=typeof WorkerGlobalScope!=='undefined'&&root instanceof WorkerGlobalScope;
   function inputError(message){const error=new Error(message);error.userMessage=message;return error;}
   function scaleAxes(value=100){
     const axes=typeof value==='number'?{x:value,y:value}:value;
@@ -84,7 +87,7 @@
     if(cached&&cached.bytes===input.bytes&&cached.formatName===formatName)return cached.pages;
     const pages=(async()=>{
       if(/\.pdf$/i.test(formatName)){
-        const doc=await PDFLib.PDFDocument.load(bytes);
+        const doc=await PDFLib.PDFDocument.load(bytes,inPrintWorker?{parseSpeed:PDFLib.ParseSpeeds.Fastest}:undefined);
         if(doc.getPageCount()>MAX_SOURCE_PAGES)throw inputError('单文件超过'+MAX_SOURCE_PAGES+'页，请拆分后重试');
         return doc.getPages().map((page,i)=>{
           const media=page.getMediaBox();
@@ -181,7 +184,7 @@
       page.drawPage(image,{...placement,xScale:width/entry.width,yScale:height/entry.height});
     }
   }
-  async function saveReachable(PDFLib,doc){
+  async function saveReachable(PDFLib,doc,{useObjectStreams=true}={}){
     await doc.flush();
     const {PDFRef,PDFDict,PDFArray,PDFStream}=PDFLib,objects=new Set(),liveRefs=new Set();
     const pending=Object.values(doc.context.trailerInfo);
@@ -195,16 +198,40 @@
       else if(obj instanceof PDFStream)pending.push(obj.dict);
     }
     for(const [ref] of doc.context.enumerateIndirectObjects())if(!liveRefs.has(ref))doc.context.delete(ref);
-    return doc.save({updateFieldAppearances:false});
+    const options={updateFieldAppearances:false,useObjectStreams};
+    if(inPrintWorker)options.objectsPerTick=Infinity;
+    return doc.save(options);
   }
-  async function saveSourcePreview(PDFLib,entries){
-    const preview=await PDFLib.PDFDocument.create(),ids=entries.map((_,i)=>i+1);
-    const images=await embedSelected(PDFLib,preview,entries,ids);
+  async function saveSourcePreview(PDFLib,entries,print,artwork){
+    // The final PDF bytes are already independent. Reuse embedded forms only
+    // when every source was printed. Undo needs even the pages left out of a print.
+    const reuse=artwork?.size===entries.length;
+    const preview=reuse?print:await PDFLib.PDFDocument.create();
+    if(reuse){
+      for(let i=preview.getPageCount()-1;i>=0;i--)preview.removePage(i);
+    }
+    const images=reuse?artwork:await embedSelected(PDFLib,preview,entries,entries.map((_,i)=>i+1));
     entries.forEach((entry,i)=>{
       const {width,height}=entry;
       drawSource(preview.addPage([width,height]),entry,images.get(i+1),{x:0,y:0,width,height});
     });
-    return saveReachable(PDFLib,preview);
+    // The temporary PDF stays in memory. Keep image and page streams compressed,
+    // but skip packing the object dictionaries for this short-lived reader.
+    return saveReachable(PDFLib,preview,{useObjectStreams:false});
+  }
+  function orderByFile(items,fileIds,getFileId){
+    if(!fileIds?.length)return items;
+    const ranks=new Map(fileIds.map((id,index)=>[id,index]));
+    const rank=item=>ranks.get(getFileId(item))??ranks.size;
+    return [...items].sort((a,b)=>rank(a)-rank(b));
+  }
+  function insertAddedPages(order,added,fileIds,getFileId){
+    const ranks=new Map((fileIds||[]).map((id,index)=>[id,index]));
+    for(const id of added){
+      const rank=ranks.get(getFileId(id));
+      const slot=rank===undefined?-1:order.findIndex(current=>(ranks.get(getFileId(current))??ranks.size)>rank);
+      order.splice(slot<0?order.length:slot,0,id);
+    }
   }
   async function arrange(PDFLib, inputs, perPage=2, options={}) {
     const {PDFDocument}=PDFLib;
@@ -234,8 +261,13 @@
     if(!entries.length) return {bytes:null,manifest:[],rejected};
     const validIds=ids=>Array.isArray(ids)&&ids.length<=entries.length&&new Set(ids).size===ids.length&&!ids.some(id=>!Number.isInteger(id)||id<1||id>entries.length);
     if(options.order!==undefined&&!validIds(options.order))throw new Error('页顺序无效，请重新生成');
-    const order=options.order===undefined?entries.map((_,i)=>i+1):[...options.order];
-    if(options.appendRemaining){const included=new Set(order);for(let id=options.appendRemaining===true?1:options.appendRemaining;id<=entries.length;id++)if(!included.has(id))order.push(id);}
+    let order=options.order===undefined?entries.map((_,i)=>i+1):[...options.order];
+    if(options.appendRemaining){
+      const included=new Set(order),added=[];
+      for(let id=options.appendRemaining===true?1:options.appendRemaining;id<=entries.length;id++)if(!included.has(id))added.push(id);
+      insertAddedPages(order,added,options.appendFileOrder,id=>entries[id-1].inputId);
+    }
+    order=orderByFile(order,options.fileOrder,id=>entries[id-1].inputId);
     if(!order.length)return {bytes:null,manifest:[],rejected,previewBytes:options.includePreview?await saveSourcePreview(PDFLib,entries):undefined};
     let segments=options.segments;
     if(options.appendRemaining&&segments?.length){
@@ -276,9 +308,9 @@
       }
     }
     const bytes=await saveReachable(PDFLib,out);
-    const previewBytes=options.includePreview?await saveSourcePreview(PDFLib,entries):undefined;
+    const previewBytes=options.includePreview?await saveSourcePreview(PDFLib,entries,out,exportImages):undefined;
     return {bytes,manifest,rejected,previewBytes};
   }
-  root.InvoicePrototype={arrange,geometry,paperLayout,normalizeSegments,pagePlan,pageNumberSize,pageNumberPlacement,MAX_SOURCE_PAGES,MAX_OUTPUT_SHEETS};
+  root.InvoicePrototype={arrange,geometry,paperLayout,normalizeSegments,pagePlan,pageNumberSize,pageNumberPlacement,orderByFile,insertAddedPages,MAX_SOURCE_PAGES,MAX_OUTPUT_SHEETS};
   if(typeof module!=='undefined')module.exports=root.InvoicePrototype;
 })(typeof globalThis!=='undefined'?globalThis:this);
