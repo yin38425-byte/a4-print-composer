@@ -7,7 +7,7 @@ using System.Diagnostics;
 
 // Runs in a dedicated STA worker. Only task-owned temporary inputs are opened.
 public static partial class OfficeConvert {
-    const int MaxPages=300;
+    const int MaxPages=1000;
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint processId);
     [STAThread]
     public static int Main(string[] args) {
@@ -59,7 +59,7 @@ public static partial class OfficeConvert {
                 AddToRecentFiles:false,PasswordDocument:password,WritePasswordDocument:password,
                 Visible:false,OpenAndRepair:false,NoEncodingDialog:true);
             Timing(clock,"open");
-            if((int)doc.ComputeStatistics(2)>MaxPages) throw new Exception("文档超过300页，请拆分后再试");
+            if((int)doc.ComputeStatistics(2)>MaxPages) throw new Exception("文档超过"+MaxPages+"页，请拆分后再试");
             Timing(clock,"inspect");
             doc.ExportAsFixedFormat(output,17,false);
             Timing(clock,"export");
@@ -86,26 +86,35 @@ public static partial class OfficeConvert {
             Timing(clock,"close");
         }
     }
-    static void ExportPresentation(dynamic doc,string output,Stopwatch clock,bool preview){
-        if((bool)doc.HasVBProject)throw new Exception("不支持带宏演示文稿，请另存为不含宏的PPTX后重试");
-        if((int)doc.Slides.Count>MaxPages)throw new Exception("演示文稿超过300页，请拆分后再试");
-        // Preserve hidden slides and source order, without notes or handout formatting.
-        for(int i=1;i<=(int)doc.Slides.Count;i++){
-            dynamic slide=doc.Slides[i],transition=null;
+    static void IncludeSlides(dynamic slides,int first,int last){
+        for(int i=first;i<=last;i++){
+            dynamic slide=slides[i],transition=null;
             try{transition=slide.SlideShowTransition;transition.Hidden=0;}
             finally{if(transition!=null)Marshal.FinalReleaseComObject((object)transition);Marshal.FinalReleaseComObject((object)slide);}
         }
+    }
+    static void ExportPresentation(dynamic doc,string output,Stopwatch clock,bool preview){
+        if((bool)doc.HasVBProject)throw new Exception("不支持带宏演示文稿，请另存为不含宏的PPTX后重试");
+        dynamic slides=doc.Slides;
+        int count=(int)slides.Count;
+        if(count>MaxPages)throw new Exception("演示文稿超过"+MaxPages+"页，请拆分后再试");
+        // Only the preview depends on the first eight. Keep the full export
+        // independent of preview success, including every hidden slide.
+        const int previewPages=8;
+        bool early=preview&&count>=80;
+        IncludeSlides(slides,1,early?previewPages:count);
         Timing(clock,"inspect");
+
         // Keep the COM range alive until the full export has completed. Releasing
         // it or clearing the collection earlier can disconnect PowerPoint.
         dynamic options=null,ranges=null,range=null;
-        if(preview&&(int)doc.Slides.Count>=80){
+        if(early){
             var stage=output+".partial.pdf";
             try{
                 options=doc.PrintOptions;
                 ranges=options.Ranges;
                 ranges.ClearAll();
-                range=ranges.Add(1,8);
+                range=ranges.Add(1,previewPages);
                 options.RangeType=4;
                 doc.ExportAsFixedFormat(stage,2,2,0,1,1,-1,range,4,"",false,false,true,true,false);
                 File.Move(stage,output+".preview.pdf");
@@ -116,6 +125,7 @@ public static partial class OfficeConvert {
                 try{File.Delete(stage);}catch{}
             }
         }
+        if(early)IncludeSlides(slides,previewPages+1,count);
         doc.ExportAsFixedFormat(output,2,2,0,1,1,-1,new DispatchWrapper(null),1,"",false,false,true,true,false);
         GC.KeepAlive((object)range);
         GC.KeepAlive((object)ranges);

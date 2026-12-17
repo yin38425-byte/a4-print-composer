@@ -1,6 +1,19 @@
 const editExportQuietMs=80;
 let nextEditRevision=0,queuedEdit=null,runningEdit=null,editExportTimer=null;
 
+// A fresh prepared array is created on import, append, retry and draft restore.
+// Keep only the last two complete PDFs for that exact set of source objects.
+const recentPrints=new WeakMap();
+const recentPrintLimit=16*1024*1024;
+function rememberPrintExport(prepared,snapshot,result,blob){
+  if(result.rejected.length||blob.size>recentPrintLimit)return;
+  const key=JSON.stringify(snapshot);
+  const previous=recentPrints.get(prepared)?.find(entry=>entry.key!==key);
+  const recent=[{key,bytes:blob,manifest:structuredClone(result.manifest),rejected:[]}];
+  if(previous&&previous.bytes.size+blob.size<=recentPrintLimit)recent.push(previous);
+  recentPrints.set(prepared,recent);
+}
+
 function editExportPending(){return !!(queuedEdit||runningEdit);}
 function discardQueuedEdit(){
   nextEditRevision++;
@@ -15,7 +28,9 @@ function scheduleEditExport(){
   queuedEdit?.resolve();
   let resolve;
   const finished=new Promise(done=>{resolve=done;});
-  queuedEdit={revision:++nextEditRevision,snapshot,segments,prepared,notBefore:performance.now()+editExportQuietMs,finished,resolve};
+  const key=JSON.stringify(snapshot);
+  const cached=recentPrints.get(prepared)?.find(entry=>entry.key===key);
+  queuedEdit={revision:++nextEditRevision,snapshot,segments,prepared,cached,notBefore:cached?0:performance.now()+editExportQuietMs,finished,resolve};
   syncAdjustmentControls();
   pumpEditExport();
   return finished;
@@ -41,16 +56,17 @@ async function runEditExport(job){
   const {snapshot,prepared}=job;
   const {layout,orientation,pageNumbers}=snapshot.settings;
   try{
-    const r=snapshot.order.length?await arrangeForPrint(prepared,layout,{
+    const r=job.cached??(snapshot.order.length?await arrangeForPrint(prepared,layout,{
       scales:snapshot.scales,offsets:snapshot.offsets,angles:snapshot.angles,order:snapshot.order,
       segments:job.segments,orientation,
       layerOrder:snapshot.layers,includePreview:false,clampOffsets:false,
       pageNumberMode:pageNumbers,removedInputIds:new Set(snapshot.removedFiles)
-    }):null;
+    }):null);
     if(!isCurrentEdit(job))return;
     if(r?.bytes){
-      renderPrintDownloads(r,prepared.filter(file=>!draftRemovedFiles.has(file.id)),snapshot);
+      const blob=renderPrintDownloads(r);
       adjustmentRows=r.manifest;
+      rememberPrintExport(prepared,snapshot,r,blob);
     }else if(!snapshot.order.length)clearPrintDownloads();
     else throw Error('没有可生成的打印稿。');
     appliedState=snapshot;appliedLayout=layout;appliedOrientation=orientation;appliedPageNumberMode=pageNumbers;

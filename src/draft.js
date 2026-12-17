@@ -16,7 +16,7 @@ async function draftRequest(path='',options={}){
   return response;
 }
 function paintDraft(){
-  const message=draftFault||(draftOffer?'有上次的排版草稿':'');
+  const message=draftEnabled&&inputs.length?draftFault:'';
   draftLabel.textContent=message;
   draftLine.hidden=!message;
   draftRestore.hidden=!draftOffer;
@@ -158,8 +158,9 @@ async function restoreLocalDraft(){
     if(prepared){
       appliedFileOrder=[...inputFileOrder];
       await renderDirectPreview(result.previewBytes,adjustmentRows);
-      if(result.bytes)renderPrintDownloads(result,prepared.filter(file=>!draftRemovedFiles.has(file.id)),rendered);
+      const blob=result.bytes&&renderPrintDownloads(result);
       appliedState=editorState();
+      if(blob)rememberPrintExport(prepared,appliedState,result,blob);
       appliedLayout=rendered.settings.layout;appliedOrientation=rendered.settings.orientation;appliedPageNumberMode=rendered.settings.pageNumbers;
       $('#adjustment').hidden=false;fitPreviewPage();
     }

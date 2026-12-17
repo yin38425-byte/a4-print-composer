@@ -1,12 +1,32 @@
 // Early slides are a view of the source only. Never pass these bytes to
 // prepareMixed, the draft store, the conversion cache or the export worker.
 let earlySlides=null;
+async function releaseSlideRenderer(state){
+  const {task,worker}=state;
+  state.task=null;state.worker=null;
+  try{await task?.destroy();}catch{/* The preview may have been cancelled. */}
+  finally{worker?.destroy();}
+}
+async function warmSlideRenderer(state){
+  const renderer=await import('./assets/pdfjs/pdf.min.mjs');
+  if(state!==earlySlides||state.rendering||state.worker)return;
+  renderer.GlobalWorkerOptions.workerSrc=new URL('./assets/pdfjs/pdf.worker.min.mjs',location.href).href;
+  const worker=state.worker=new renderer.PDFWorker();
+  try{await worker.promise;}
+  catch{
+    if(state.worker===worker&&!state.rendering){
+      state.worker=null;
+      worker.destroy();
+    }
+  }
+}
 function dropSlidePreview(state=earlySlides){
   if(!state||state!==earlySlides)return;
   earlySlides=null;
   clearTimeout(state.timer);
+  clearTimeout(state.warmTimer);
   state.controller.abort();
-  state.task?.destroy().catch(()=>{});
+  void releaseSlideRenderer(state);
   state.panel?.remove();
   $('#empty').classList.remove('showing-early-slides');
 }
@@ -29,9 +49,19 @@ function requestSlidePreview(job){
   const poll=async()=>{
     if(state!==earlySlides||job.state!=='running')return;
     try{
+      const start=performance.now();
+      // A held preview request gives us time to start the renderer. Avoid
+      // speculative workers on immediate replies from queued jobs and WPS.
+      state.warmTimer=setTimeout(()=>{void warmSlideRenderer(state).catch(()=>{});},350);
       const response=await fetch('./slide-preview/'+id,{headers:{'X-Local-Token':'__SESSION_TOKEN__'},signal:state.controller.signal});
+      clearTimeout(state.warmTimer);
       if(state!==earlySlides)return;
-      if(response.status===204){state.timer=setTimeout(poll,850);return;}
+      if(response.status===204){
+        // Renew a completed long poll quickly. A job still in the queue or
+        // a converter without previews returns immediately and needs backoff.
+        state.timer=setTimeout(poll,performance.now()-start>=7500?75:850);
+        return;
+      }
       if(!response.ok)throw Error('预览暂不可用');
       await showSlidePreview(state,new Uint8Array(await response.arrayBuffer()));
     }catch{dropSlidePreview(state);}
@@ -40,10 +70,11 @@ function requestSlidePreview(job){
   return id;
 }
 async function showSlidePreview(state,data){
+  state.rendering=true;
   const renderer=await import('./assets/pdfjs/pdf.min.mjs');
   if(state!==earlySlides)return;
   renderer.GlobalWorkerOptions.workerSrc=new URL('./assets/pdfjs/pdf.worker.min.mjs',location.href).href;
-  const task=state.task=renderer.getDocument({data,isEvalSupported:false,stopAtErrors:true,useWasm:false,
+  const task=state.task=renderer.getDocument({data,worker:state.worker,isEvalSupported:false,stopAtErrors:true,useWasm:false,
     cMapUrl:new URL('./assets/pdfjs/cmaps/',location.href).href,cMapPacked:true,
     standardFontDataUrl:new URL('./assets/pdfjs/standard_fonts/',location.href).href});
   const doc=await task.promise;
@@ -75,6 +106,5 @@ async function showSlidePreview(state,data){
       syncSlidePreview();
     }
   }
-  state.task=null;
-  await task.destroy();
+  await releaseSlideRenderer(state);
 }

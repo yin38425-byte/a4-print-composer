@@ -35,7 +35,8 @@ public static class LocalLayout {
             string runtime=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LocalLayout");
             Directory.CreateDirectory(runtime);
             var cachePath=headless&&args.Length>1?Path.GetFullPath(args[1]):Path.Combine(runtime,"ConversionCache");
-            conversionCache=new ConversionDiskCache(cachePath,Path.Combine(root,"OfficeConvert.exe"));
+            conversionCache=new ConversionDiskCache(cachePath,root,
+                "__CONVERTER_SOURCE__","__CONVERTER_BINARY__","__BATCH_SOURCE__","__BATCH_BINARY__");
             if(!headless||args.Length>2)drafts=new DraftStore(headless?args[2]:Path.Combine(runtime,"Draft"));
             var batchExe=Path.Combine(root,"OfficeBatch.exe");
             if(File.Exists(batchExe))powerPointBatch=new PowerPointBatchClient(slideConversionLock,batchExe);
@@ -80,7 +81,7 @@ public static class LocalLayout {
         catch(Exception){MessageBox.Show("本地助手已启动。浏览器未能自动打开，请复制窗口中的地址，粘贴到Edge或Chrome地址栏。","打开浏览器",MessageBoxButtons.OK,MessageBoxIcon.Information);}
     }
     static void Accept() {
-        while(running)try {var client=listener.AcceptTcpClient();ThreadPool.QueueUserWorkItem(_=>Handle(client));}catch{if(!running)return;}
+        while(running)try {var client=listener.AcceptTcpClient();Task.Run(()=>Handle(client));}catch{if(!running)return;}
     }
     static void ReplyHeader(NetworkStream stream,int status,string type,long length) {
         string headers="HTTP/1.1 "+status+" Result\r\nContent-Type: "+type+"\r\nContent-Length: "+length+"\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self' blob: data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'\r\n\r\n";
@@ -124,7 +125,7 @@ public static class LocalLayout {
             if(Monitor.TryEnter(gate,250))return true;
         return false;
     }
-    static void Handle(TcpClient client) {
+    static async Task Handle(TcpClient client) {
         using(client) {client.ReceiveTimeout=15000;client.SendTimeout=15000;using(var s=client.GetStream())try {
             var header=new List<byte>();int b;
             while((b=s.ReadByte())!=-1) {header.Add((byte)b);int n=header.Count;
@@ -165,8 +166,17 @@ public static class LocalLayout {
             }
             var previewPrefix="/"+token+"/slide-preview/";
             if(req[0]=="GET"&&req[1].StartsWith(previewPrefix,StringComparison.Ordinal)){
-                string path;
-                if(previews.TryGetValue(req[1].Substring(previewPrefix.Length),out path)){
+                // Wait only for a registered conversion. The converter publishes
+                // the complete preview by rename. Never hold a thread or Office
+                // lock while waiting for it, or follow a reused ticket to a new job.
+                string ticket=req[1].Substring(previewPrefix.Length),path,active;
+                if(previews.TryGetValue(ticket,out path)){
+                    var wait=Stopwatch.StartNew();
+                    while(!File.Exists(path)&&wait.ElapsedMilliseconds<8000){
+                        if(!running||ClientDisconnected(client))return;
+                        await Task.Delay(65).ConfigureAwait(false);
+                        if(!previews.TryGetValue(ticket,out active)||active!=path)break;
+                    }
                     byte[] data=null;
                     try{
                         var file=new FileInfo(path);

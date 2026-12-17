@@ -27,7 +27,7 @@ const [url,out]=process.argv.slice(2);fs.mkdirSync(out,{recursive:true});
  await page.locator('.segment-from').nth(1).fill('99');await page.locator('#build').click();assert.match(await page.locator('#segment-message').innerText(),/未生效/);
  await page.locator('.segment-from').nth(1).fill('4');await page.locator('#build').click();await idle();
  await page.locator('.source-clip[data-source-id="9"]').focus();await page.keyboard.press('Alt+ArrowLeft');await idle();await shrink(9);
- async function save(name){const download=page.waitForEvent('download');await page.locator('#downloads a').filter({hasText:'下载 A4 打印稿'}).click();await(await download).saveAs(path.join(out,name+'.pdf'));if(!await page.locator('#manifest-details').evaluate(el=>el.open))await page.locator('#manifest-details summary').click();const json=page.waitForEvent('download');await page.locator('#manifest-export a').filter({hasText:'下载处理清单'}).click();await(await json).saveAs(path.join(out,name+'.json'));}
+ async function save(name){const download=page.waitForEvent('download');await page.locator('#downloads a').filter({hasText:'下载 A4 打印稿'}).click();await(await download).saveAs(path.join(out,name+'.pdf'));fs.writeFileSync(path.join(out,name+'.json'),JSON.stringify(await page.evaluate(()=>({files:adjustmentRows,segments:draftSegments}))));}
  await save('segmented-landscape');
  await page.locator('#segments-toggle').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(out,'segmented-settings.png')});
  await page.locator('.swiss-orientation button[data-value="portrait"]').click();await page.locator('#build').click();await idle();await save('segmented-portrait');

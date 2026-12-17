@@ -59,7 +59,7 @@ const near=(a,b,label)=>assert(Math.abs(a-b)<.35,`${label}: ${a} != ${b}`);
   assert.deepEqual(await page.evaluate(()=>draftOrder.slice(0,2)),[2,1]);near((await box(1)).width,stretched.width,'swap carries width');near((await box(1)).height,stretched.height,'swap carries height');
   r=await drag(6,'sw',40,0);near(r.after.width,r.before.width-40,'PNG independent width');near(r.after.height,r.before.height,'PNG fixed height');checkAnchor(r.before,r.after,-1,1);await save('free-resize-final');
   await page.locator('.editable-paper').first().screenshot({path:path.join(out,'free-resize-preview.png')});
-  assert.deepEqual(errors,[]);assert(!/NaN|undefined|null%|\[object Object\]/.test(await page.locator('#manifest').innerText()));
+  assert.deepEqual(errors,[]);assert(!/NaN|undefined|null%|\[object Object\]/.test(await page.evaluate(()=>adjustmentRows.map(r=>[r.zoomXPercent,r.zoomYPercent].join('/')).join(' '))));
   fs.writeFileSync(path.join(out,'browser-results.json'),JSON.stringify({passed:true,tests:['horizontal','vertical','free diagonal','Shift ratio after stretch','undo','Escape','keyboard width','swap preserves axes','PNG resize'],samples,errors},null,2));
   console.log('PASS: real Chrome mouse/keyboard resizing and '+samples.length+' PDF downloads; axis independence, anchors, Shift, undo, Escape, swap and PNG');
  }finally{await browser.close();}

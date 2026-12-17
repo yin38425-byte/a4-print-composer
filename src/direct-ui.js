@@ -5,7 +5,7 @@ let appliedLayout=null,appliedOrientation=null,appliedPageNumberMode=null,prepar
 let inputFileOrder=[],appliedFileOrder=[];
 let draftRemovedFiles=new Set();
 let downloadPending=false;
-let latestManifestRows=null;
+let generatingPrint=false;
 let multiPageMode=false,selectionAnchor=null;
 const selectedPages=new Set();
 function scaleValue(map,sequence){return map[sequence]??100;}
@@ -37,7 +37,6 @@ function changedState(a,b){return JSON.stringify(a)!==JSON.stringify(b);}
 function resetAdjustment(){
   if(typeof discardQueuedEdit==='function')discardQueuedEdit();
   if(typeof stopPrintWorker==='function')stopPrintWorker();
-  latestManifestRows=null;
   clearPageSelection();
   appliedFileOrder=[];
   preparedForAdjustment=null;adjustmentRows=[];sourceRows=[];draftScales={};draftOffsets={};draftAngles={};draftOrder=[];draftLayerOrder=[];appliedState=null;selectedSource=null;dragState=null;undoHistory=[];
@@ -53,7 +52,7 @@ function syncAdjustmentControls(){
   if(typeof syncSegmentControls==='function')syncSegmentControls();
   const pending=adjustmentPending(),settingsPending=layoutSettingsPending(),row=adjustmentRows.find(r=>r.sequence===selectedSource);
   const exporting=typeof editExportPending==='function'&&editExportPending();
-  $('#build span').textContent=busy?'正在处理…':settingsPending?'更新打印稿':exporting?'正在更新打印稿…':'生成打印稿';
+  $('#build span').textContent=generatingPrint?'正在生成':busy?'正在处理…':settingsPending?'更新打印稿':exporting?'正在更新打印稿…':'生成打印稿';
   $('#paper-editor').inert=settingsPending;
   $('#downloads').hidden=!$('#downloads').children.length;
   $('#downloads').style.visibility=busy||pending||settingsPending||exporting||!!dragState?'hidden':'';
@@ -249,29 +248,20 @@ $('#orientation').onchange=$('#layout').onchange;
 $('#page-number-mode').onchange=()=>{if(preparedForAdjustment)syncAdjustmentControls();};
 
 function clearPrintDownloads(){
-  urls.forEach(URL.revokeObjectURL);urls=[];$('#downloads').replaceChildren();$('#issues').replaceChildren();$('#manifest').replaceChildren();
-  latestManifestRows=null;
-  $('#manifest-details').hidden=true;
+  urls.forEach(URL.revokeObjectURL);urls=[];$('#downloads').replaceChildren();$('#issues').replaceChildren();
 }
-function renderOpenManifest(){
-  if(latestManifestRows&&$('#manifest-details').open&&!$('#manifest').children.length)renderManifest(latestManifestRows);
-}
-$('#manifest-details').addEventListener?.('toggle',renderOpenManifest);
-function renderPrintDownloads(r,prepared,snapshot){
+function renderPrintDownloads(r){
   clearPrintDownloads();
   r.rejected.forEach(x=>{const li=document.createElement('li');li.textContent=x.file+'：'+x.reason;$('#issues').append(li);});
   const pages=Math.max(...r.manifest.map(x=>x.outputPage));
-  const pdf=URL.createObjectURL(new Blob([r.bytes],{type:'application/pdf'}));urls.push(pdf);
-  const blankPagesSkipped=prepared.filter(x=>x.skippedTrailingBlankPages).map(x=>({file:x.name,pages:x.skippedTrailingBlankPages}));
-  const {layout:perPage,orientation,pageNumbers:pageNumberMode}=snapshot?.settings||editorSettings();
-  const json=URL.createObjectURL(new Blob([JSON.stringify({paper:'A4',orientation,perPage,pageNumberMode,segments:snapshot?.segments||draftSegments,files:r.manifest,skipped:r.rejected,blankPagesSkipped},null,2)],{type:'application/json'}));urls.push(json);
-  for(const [url,name,label,style]of [[pdf,'文档拼版_'+pages+'页.pdf','下载','primary'],[json,'文档拼版_处理清单.json','下载处理清单','secondary-link']]){
-    const a=document.createElement('a');a.href=url;a.download=name;a.textContent=label;a.className=style;
-    if(style==='primary')a.onclick=()=>{downloadPending=false;};
-    $('#downloads').append(a);
-  }
+  const blob=r.bytes instanceof Blob?r.bytes:new Blob([r.bytes],{type:'application/pdf'});
+  const pdf=URL.createObjectURL(blob);urls.push(pdf);
+  const a=document.createElement('a');
+  a.href=pdf;a.download='文档拼版_'+pages+'页.pdf';a.textContent='下载';a.className='primary';
+  a.onclick=()=>{downloadPending=false;};
+  $('#downloads').append(a);
   downloadPending=true;
-  latestManifestRows=r.manifest;$('#manifest-details').hidden=false;renderOpenManifest();return pages;
+  return blob;
 }
 async function generatePrint(adjusting,retryFailed=false,readyOnly=false,reorderHistory=null){
   if(busy||dragState||(!adjusting&&!inputs.length)||(adjusting&&!preparedForAdjustment))return;
@@ -288,7 +278,8 @@ async function generatePrint(adjusting,retryFailed=false,readyOnly=false,reorder
   };
   const fitAfterGeneration=!adjusting||layoutSettingsPending(true);
   const previous=typeof discardQueuedEdit==='function'?discardQueuedEdit():null;
-  if(!adjusting)clearOutput();setBusy(true);status(adjusting?'正在更新打印稿…':'正在本地排版…');
+  if(!adjusting)clearOutput();
+  generatingPrint=true;setBusy(true);status(adjusting?'正在更新打印稿…':'正在本地排版…');
   if(!adjusting)uploadNotice('正在处理文档，请稍候','','progress');
   try{
     if(previous)await previous;
@@ -349,12 +340,13 @@ async function generatePrint(adjusting,retryFailed=false,readyOnly=false,reorder
       await renderDirectPreview(r.previewBytes,r.manifest);
     }
     if(!adding)finishFileOrder();
-    renderPrintDownloads(r,prepared.filter(file=>!draftRemovedFiles.has(file.id)));
+    const blob=renderPrintDownloads(r);
     preparedForAdjustment=prepared;preparedInputCount=inputs.length;
     adjustmentRows=r.manifest;draftOrder=r.manifest.map(row=>row.sequence);
     if(!adjusting)sourceRows=[...r.manifest];
     if(reordered&&!adding)rebuildDirectPapers(adjustmentRows);
     appliedState=editorState();
+    if(typeof rememberPrintExport==='function')rememberPrintExport(prepared,appliedState,r,blob);
     appliedLayout=Number($('#layout').value);appliedOrientation=$('#orientation').value;appliedPageNumberMode=$('#page-number-mode').value;
     editorNodes.forEach((_,sequence)=>paintDirectSource(sequence));
     $('#adjustment').hidden=false;$('#preview').hidden=true;$('#empty').hidden=true;
@@ -367,5 +359,5 @@ async function generatePrint(adjusting,retryFailed=false,readyOnly=false,reorder
   }catch(e){
     if(!adjusting){disposeDirectPreview();$('#empty').hidden=false;uploadNotice('未完成文档处理',e.message);}
     status((adjusting?'更新失败，当前调整已保留：':'未生成可编辑预览：')+e.message,'error');
-  }finally{setBusy(false);}
+  }finally{generatingPrint=false;setBusy(false);}
 }

@@ -30,7 +30,7 @@ const out=path.resolve(process.argv[2]||path.join(__dirname,'../artifacts/worksp
  assert.match(await page.locator('.source-clip').first().getAttribute('style'),/rotate\(90deg\)/);
  const download=page.waitForEvent('download');await page.locator('#downloads a').first().click();const pdfPath=path.join(out,'rotated-mixed.pdf');await(await download).saveAs(pdfPath);
  const rotatedPdf=await P.PDFDocument.load(fs.readFileSync(pdfPath));assert.equal(rotatedPdf.getPages().at(0).getWidth()<rotatedPdf.getPages().at(0).getHeight(),true);
- await page.locator('#manifest-details summary').click();const manifest=page.waitForEvent('download');await page.locator('#manifest-export a').click();const jsonPath=path.join(out,'rotated-mixed.json');await(await manifest).saveAs(jsonPath);assert.equal(JSON.parse(fs.readFileSync(jsonPath)).files[0].rotationDegrees,90);
+ assert.equal(await page.evaluate(()=>adjustmentRows[0].rotationDegrees),90);
  await page.locator('#direct-undo').click();await page.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await page.evaluate(()=>draftAngles[1]||0),0);
  await page.locator('#direct-redo').click();await page.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await page.evaluate(()=>draftAngles[1]),90);
  await page.locator('#direct-reset-all').click();await page.waitForFunction(()=>!busy&&!adjustmentPending());assert.equal(await page.evaluate(()=>draftAngles[1]||0),0);

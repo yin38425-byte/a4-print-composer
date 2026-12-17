@@ -1,5 +1,12 @@
 const sources=new Map();
 self.onmessage=async({data})=>{
+  if(data.warm){
+    const {key,file}=data.warm;
+    sources.set(key,file);
+    try{await InvoicePrototype.warmPdf(PDFLib,file);}
+    catch{/* arrange reports errors per file, including password-protected PDFs. */}
+    return;
+  }
   const {request,keys,added,perPage,options}=data;
   try{
     const selected=new Set(keys);

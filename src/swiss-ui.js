@@ -153,15 +153,6 @@ function syncPreviewToolbar(){
 }
 new MutationObserver(syncPreviewToolbar).observe(adjustmentToolbar,{attributes:true,attributeFilter:['hidden']});
 syncPreviewToolbar();
-const manifestExport=document.createElement('div');
-manifestExport.id='manifest-export';
-document.getElementById('manifest-details').append(manifestExport);
-const downloads=document.getElementById('downloads');
-new MutationObserver(()=>{
-  const secondary=downloads.querySelector('.secondary-link');
-  if(secondary)manifestExport.replaceChildren(secondary);
-  else if(!downloads.querySelector('.primary'))manifestExport.replaceChildren();
-}).observe(downloads,{childList:true});
 
 function showLocalLaunchNotice(){
   uploadNotice('请通过启动程序打开','当前直接打开了 index.html，浏览器无法加载 PDF 预览。请关闭此页，在同一文件夹双击「启动文档拼版.exe」，使用自动打开的网页。');

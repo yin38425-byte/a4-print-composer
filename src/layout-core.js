@@ -1,6 +1,6 @@
 /* PROTOTYPE: Can a fixed, local workflow handle mixed files without per-order support? */
 (function(root){
-  const MAX_SOURCE_PAGES=300,MAX_OUTPUT_SHEETS=Math.ceil(MAX_SOURCE_PAGES/2);
+  const MAX_SOURCE_PAGES=1000,MAX_OUTPUT_SHEETS=Math.ceil(MAX_SOURCE_PAGES/2);
   // The dedicated print worker can process one request without yielding to UI timers.
   // Keep pdf-lib's cooperative defaults when arranging on the main thread.
   const inPrintWorker=typeof WorkerGlobalScope!=='undefined'&&root instanceof WorkerGlobalScope;
@@ -82,6 +82,38 @@
   }
   const sourceCache=new WeakMap();
   const artworkCache=new WeakMap();
+  // Office templates can repeat thousands of identical gradient stops.
+  // Share only self-contained numeric functions within this in-memory source.
+  function shareGradientStops(lib,ctx){
+    const {PDFName,PDFDict,PDFNumber,PDFArray,PDFRef}=lib;
+    const type=PDFName.of('FunctionType'),functions=PDFName.of('Functions');
+    const fields=new Set(['FunctionType','Domain','C0','C1','N','Range'].map(k=>PDFName.of(k)));
+    const seen=new Map(),checked=new Map();
+    const numeric=value=>value instanceof PDFNumber||
+      (value instanceof PDFArray&&value.size()<=32&&value.asArray().every(n=>n instanceof PDFNumber));
+    for(const [,obj] of ctx.enumerateIndirectObjects()){
+      if(!(obj instanceof PDFDict)||obj.get(type)?.asNumber?.()!==3)continue;
+      const stops=obj.get(functions);
+      if(!(stops instanceof PDFArray))continue;
+      for(let i=0;i<stops.size();i++){
+        const ref=stops.get(i);
+        if(!(ref instanceof PDFRef))continue;
+        if(!checked.has(ref)){
+          const fn=ctx.lookup(ref);
+          let canonical=ref;
+          if(fn instanceof PDFDict&&fn.get(type)?.asNumber?.()===2&&
+             fn.keys().every(k=>fields.has(k))&&fn.values().every(numeric)){
+            const key=fn.toString();
+            canonical=seen.get(key)??ref;
+            seen.set(key,canonical);
+          }
+          checked.set(ref,canonical);
+        }
+        const replacement=checked.get(ref);
+        if(replacement!==ref)stops.set(i,replacement);
+      }
+    }
+  }
   function readSource(PDFLib,input,bytes,formatName){
     const cached=sourceCache.get(input);
     if(cached&&cached.bytes===input.bytes&&cached.formatName===formatName)return cached.pages;
@@ -89,6 +121,7 @@
       if(/\.pdf$/i.test(formatName)){
         const doc=await PDFLib.PDFDocument.load(bytes,inPrintWorker?{parseSpeed:PDFLib.ParseSpeeds.Fastest}:undefined);
         if(doc.getPageCount()>MAX_SOURCE_PAGES)throw inputError('单文件超过'+MAX_SOURCE_PAGES+'页，请拆分后重试');
+        shareGradientStops(PDFLib,doc.context);
         return doc.getPages().map((page,i)=>{
           const media=page.getMediaBox();
           const clip={left:media.x,bottom:media.y,right:media.x+media.width,top:media.y+media.height};
@@ -109,6 +142,12 @@
     sourceCache.set(input,{bytes:input.bytes,formatName,pages});
     return pages;
   }
+  async function warmPdf(PDFLib,input){
+    const pages=await readSource(PDFLib,input,new Uint8Array(input.bytes),input.formatName||input.name);
+    // Reuse the exact page nodes later, without generating a partial print or
+    // copying their fonts and images into a second document.
+    for(const entry of pages)pageArtwork(PDFLib,entry.page);
+  }
   function pageArtwork(PDFLib,page){
     const cached=artworkCache.get(page);
     if(cached)return cached;
@@ -119,13 +158,14 @@
     const node=PDFPageLeaf.fromMapWithContext(new Map([
       [PDFName.of('Type'),PDFName.of('Page')],
       [PDFName.of('MediaBox'),original.MediaBox()],
-      [PDFName.of('Resources'),removeUnusedXObjects(PDFLib,ctx,resources,contents)],
       [PDFName.of('Contents'),contents]
     ]),ctx,false);
+    const decoded=cacheOriginalDrawing(PDFLib,node);
+    node.set(PDFName.of('Resources'),removeUnusedXObjects(PDFLib,ctx,resources,contents,decoded));
     artworkCache.set(page,node);
     return node;
   }
-  function removeUnusedXObjects(lib,ctx,resources,contents){
+  function removeUnusedXObjects(lib,ctx,resources,contents,decoded){
     const {PDFName,PDFArray,PDFDict,PDFRawStream,PDFContentStream}=lib;
     const xObjectKey=PDFName.of('XObject'),fontsKey=PDFName.of('Font');
     try{
@@ -141,7 +181,7 @@
         if(scanned.has(stream))return;
         scanned.add(stream);
         if(stream instanceof PDFArray){for(let i=0;i<stream.size();i++)scan(stream.get(i));return;}
-        const bytes=stream instanceof PDFRawStream?lib.decodePDFRawStream(stream).decode():stream instanceof PDFContentStream?stream.getUnencodedContents():null;
+        const bytes=decoded??(stream instanceof PDFRawStream?lib.decodePDFRawStream(stream).decode():stream instanceof PDFContentStream?stream.getUnencodedContents():null);
         if(!bytes)throw new Error('Unsupported content stream');
         const source=new TextDecoder().decode(bytes);
         if(source.includes('\uFFFD'))throw new Error('Non-ASCII content name');
@@ -158,6 +198,47 @@
       const copy=resources.clone(ctx);copy.set(xObjectKey,chosen);return copy;
     }catch{return resources;}
   }
+  // Keep only the compressed drawing commands. A cached Form or resource
+  // dictionary would retain the entire previous output and its other pages.
+  const drawingBytes=new WeakMap();
+  // A single zlib stream can be the Form body as-is. Only reuse the
+  // drawing bytes. Resources are still filtered and copied into each export.
+  function cacheOriginalDrawing(lib,node){
+    const stream=node.Contents();
+    if(!(stream instanceof lib.PDFRawStream)||stream.getContentsSize()>65536||
+       stream.dict.get(lib.PDFName.of('Filter'))!==lib.PDFName.of('FlateDecode')||
+       stream.dict.keys().length!==2||!stream.dict.has(lib.PDFName.of('Length')))return;
+    const raw=stream.getContents();
+    if(raw.length<8||raw[0]!==0x78||(raw[1]&32))return;
+    // pdf-lib can tolerate missing or damaged zlib trailers. In that case
+    // let the usual embedder re-encode the stream for stricter PDF readers.
+    const decoded=lib.decodePDFRawStream(stream).decode();
+    let a=1,b=0;
+    for(let i=0;i<decoded.length;){
+      const end=Math.min(i+5552,decoded.length);
+      while(i<end){a+=decoded[i++];b+=a;}
+      a%=65521;b%=65521;
+    }
+    const checksum=new DataView(raw.buffer,raw.byteOffset+raw.length-4,4).getUint32(0);
+    if(checksum===b*65536+a)drawingBytes.set(node,raw);
+    return decoded;
+  }
+
+  async function reuseDrawings(lib,dest,group,images){
+    if(!group.every(({node})=>drawingBytes.has(node)))return false;
+    const ctx=dest.context,copy=lib.PDFObjectCopier.for(group[0].node.context,ctx).copy;
+    for(const {id,node,clip,matrix} of group){
+      const {left,bottom,right,top}=clip;
+      const ref=ctx.register(ctx.stream(drawingBytes.get(node),{
+        Type:'XObject',Subtype:'Form',FormType:1,Filter:'FlateDecode',
+        BBox:[left,bottom,right,top],Matrix:matrix,Resources:copy(node.Resources())
+      }));
+      const embedder=await lib.PDFPageEmbedder.for(node,clip,matrix);
+      images.set(id,lib.PDFEmbeddedPage.of(ref,dest,embedder));
+    }
+    return true;
+  }
+
   async function embedSelected(PDFLib,dest,entries,ids){
     const {PDFImage}=PDFLib;
     const images=new Map(),pdfGroups=new Map();
@@ -172,8 +253,16 @@
       pdfGroups.get(ctx).push({id,node,clip:entry.clip,matrix:entry.matrix});
     }
     for(const group of pdfGroups.values()){
+      if(await reuseDrawings(PDFLib,dest,group,images))continue;
       const forms=await dest.embedPages(group,group.map(x=>x.clip),group.map(x=>x.matrix));
-      group.forEach(({id},i)=>images.set(id,forms[i]));
+      for(const [i,{id,node}] of group.entries()){
+        const form=forms[i];
+        images.set(id,form);
+        await form.embed();
+        const stream=dest.context.lookup(form.ref);
+        if(stream.dict.get(PDFLib.PDFName.of('Filter'))===PDFLib.PDFName.of('FlateDecode')&&stream.getContentsSize()<=65536)
+          drawingBytes.set(node,stream.getContents());
+      }
     }
     return images;
   }
@@ -211,9 +300,19 @@
       for(let i=preview.getPageCount()-1;i>=0;i--)preview.removePage(i);
     }
     const images=reuse?artwork:await embedSelected(PDFLib,preview,entries,entries.map((_,i)=>i+1));
+    let paint;
     entries.forEach((entry,i)=>{
       const {width,height}=entry;
-      drawSource(preview.addPage([width,height]),entry,images.get(i+1),{x:0,y:0,width,height});
+      const page=preview.addPage([width,height]),image=images.get(i+1);
+      if(entry.kind==='image'){
+        page.drawImage(image,{x:0,y:0,width,height});
+        return;
+      }
+      // Forms already include the source rotation and origin. At native size
+      // every preview page can share the same command with its own resources.
+      if(!paint)paint=preview.context.register(preview.context.stream('q\n/Src Do\nQ\n'));
+      page.node.setXObject(PDFLib.PDFName.of('Src'),image.ref);
+      page.node.addContentStream(paint);
     });
     // The temporary PDF stays in memory. Keep image and page streams compressed,
     // but skip packing the object dictionaries for this short-lived reader.
@@ -311,6 +410,6 @@
     const previewBytes=options.includePreview?await saveSourcePreview(PDFLib,entries,out,exportImages):undefined;
     return {bytes,manifest,rejected,previewBytes};
   }
-  root.InvoicePrototype={arrange,geometry,paperLayout,normalizeSegments,pagePlan,pageNumberSize,pageNumberPlacement,orderByFile,insertAddedPages,MAX_SOURCE_PAGES,MAX_OUTPUT_SHEETS};
+  root.InvoicePrototype={arrange,warmPdf,geometry,paperLayout,normalizeSegments,pagePlan,pageNumberSize,pageNumberPlacement,orderByFile,insertAddedPages,MAX_SOURCE_PAGES,MAX_OUTPUT_SHEETS};
   if(typeof module!=='undefined')module.exports=root.InvoicePrototype;
 })(typeof globalThis!=='undefined'?globalThis:this);

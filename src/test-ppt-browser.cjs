@@ -35,7 +35,7 @@ fs.mkdirSync(out,{recursive:true});
   await page.waitForFunction(()=>!busy&&!adjustmentPending());
   const reordered=await page.evaluate(()=>adjustmentRows);assert.equal(reordered[0].sourcePage,2);assert.equal(reordered[0].file,'synthetic-video.pptx');
   const dl=page.waitForEvent('download');await page.locator('#downloads a').filter({hasText:'下载 A4 打印稿'}).click();await(await dl).saveAs(path.join(out,'mixed-ppt.pdf'));
-  await page.locator('#manifest-details summary').click();const manifest=page.waitForEvent('download');await page.locator('#manifest-export a').filter({hasText:'下载处理清单'}).click();await(await manifest).saveAs(path.join(out,'mixed-ppt.json'));
+  fs.writeFileSync(path.join(out,'mixed-ppt.json'),JSON.stringify(await page.evaluate(()=>({files:adjustmentRows}))));
   await page.screenshot({path:path.join(out,'mixed-ppt-preview.png'),fullPage:true});
   assert.deepEqual(errors,[]);
   const token=new URL(url).pathname.split('/')[1],rejected=[];

@@ -47,8 +47,6 @@ html=html.replace(oldHandler[0],'');
 for(const [before,after] of [
  ['function clearOutput(){','function clearOutput(keepAdjustment=false){if(!keepAdjustment)resetAdjustment();'],
  ['document.querySelectorAll(\'.remove\').forEach(b=>b.disabled=value);', 'document.querySelectorAll(\'.remove,.file-order-handle\').forEach(b=>b.disabled=value);syncAdjustmentControls();'],
- ["['文件','来源页','输出页','位置']","['文件','来源页','输出页','位置','比例']"],
- ['[r.file,r.sourcePage,r.outputPage,r.slot]','[r.file,r.sourcePage,r.outputPage,r.slot,scaleText({x:r.zoomXPercent,y:r.zoomYPercent})]']
 ]){
  if(!html.includes(before))throw Error('Missing adjustment integration point: '+before);
  html=html.replace(before,after);
@@ -64,7 +62,6 @@ html=html.replaceAll('多格式排版','文档拼版');
 html=html.replace(/<header class="topbar">.*?<\/header>/s,'');
 html=html.replace('把文档与图片，整齐排在一起。','文档拼版');
 html=html.replace(/<div class="intro"><div><h1>文档拼版<\/h1><p>.*?<\/p><\/div><\/div>/s,'<div class="intro"><h1>文档拼版</h1></div>');
-html=html.replace('选择文件</h2>','文件</h2>');
 html=html.replaceAll('点击选择，或将文件拖到这里','继续添加文件');
 html=html.replace(/<details class="help-details">.*?<\/details>/s,'');
 html=html.replace('<title>文档拼版 · 本地打印工作台</title>','<title>文档拼版 v'+version+'</title>');

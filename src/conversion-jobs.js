@@ -1,5 +1,6 @@
 const officeJobs=new WeakMap(),convertedByDigest=new Map();
-const presentationBatches=new WeakMap();
+// One ID per tab. The helper still closes PowerPoint after its normal idle timeout.
+let presentationBatch;
 const officeQueues={word:[],excel:[],ppt:[]},activeOffice=new Map();
 const conversionCacheLimit=64*1024*1024;
 const queuedCacheLookupLimit=2;
@@ -43,8 +44,10 @@ async function lookupOfficeCache(job){
 async function convertOffice(job){
   const {file,ext,family,controller:{signal}}=job;
   const headers={'X-Local-Token':'__SESSION_TOKEN__','Content-Type':'application/octet-stream'};
-  const batch=presentationBatches.get(file);
-  if(batch)headers['X-Layout-Batch']=batch;
+  if(family==='ppt'){
+    presentationBatch??=crypto.randomUUID().replace(/-/g,'');
+    headers['X-Layout-Batch']=presentationBatch;
+  }
   const body=file.bytes??await readDraftOriginal(file);
   signal.throwIfAborted();
   if(family==='ppt'&&typeof requestSlidePreview==='function'){
@@ -132,11 +135,6 @@ function cancelInputConversion(file){
   job.state='cancelled';job.controller.abort();job.resolve(job);notifyOfficeJob(file);
 }
 function prefetchMixed(files){
-  const presentations=files.filter(file=>officeType(file).family==='ppt');
-  if(presentations.length>1){
-    const batch=crypto.randomUUID().replace(/-/g,'');
-    for(const file of presentations)presentationBatches.set(file,batch);
-  }
   for(const file of files)startOfficeJob(file);
 }
 function prepareOfficeResult(file,job,readyOnly){
@@ -156,9 +154,14 @@ async function prepareMixed(files,{quiet=false,readyOnly=false}={}){
   report();
   return Promise.all(files.map(async(file,i)=>{
     const job=jobs[i];
-    if(!job)return file;
-    if(!readyOnly)await job.promise;
-    completed++;report();
-    return prepareOfficeResult(file,job,readyOnly);
+    if(job&&!readyOnly)await job.promise;
+    const prepared=job?prepareOfficeResult(file,job,readyOnly):file;
+    if(job){completed++;report();}
+    // Use only the wait for other files. A ready-only build must return immediately.
+    if(!quiet&&!readyOnly&&!prepared.error&&typeof warmPrintSource==='function'&&
+       jobs.some(other=>other?.state==='queued'||other?.state==='running')){
+      warmPrintSource(prepared);
+    }
+    return prepared;
   }));
 }

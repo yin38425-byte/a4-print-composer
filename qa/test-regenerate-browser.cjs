@@ -165,7 +165,8 @@ const server=http.createServer((req,res)=>{
     await fast.waitForFunction(()=>!busy&&adjustmentRows.length===4);
     assert.ok(workerUrls.some(name=>name.endsWith('/assets/print-worker.js')));
     assert.equal(await fast.evaluate(()=>workerDisabled),false);
-    assert.equal(await fast.locator('#manifest tr').count(),0,'closed details do not rebuild the manifest');
+    assert.equal(await fast.locator('#manifest-details,#manifest-export,#downloads .secondary-link').count(),0);
+    assert.equal(await fast.locator('.editable-paper figcaption').first().textContent(),'第 1 页');
     await fast.evaluate(()=>{
       const arrange=arrangeForPrint;
       window.offsetsSent=[];
@@ -185,12 +186,8 @@ const server=http.createServer((req,res)=>{
     await fast.evaluate(()=>releaseOldExport());
     await fast.waitForFunction(()=>!editExportPending()&&!adjustmentPending());
     assert.deepEqual(await fast.evaluate(()=>offsetsSent),[1,9],'an active export can finish and only the last queued revision follows it');
-    await fast.locator('#manifest-details summary').click();
-    await fast.waitForFunction(()=>document.querySelectorAll('#manifest tbody tr').length===4);
-    assert.equal(await fast.locator('#manifest tbody tr').count(),4);
-    const [manifestFile]=await Promise.all([fast.waitForEvent('download'),fast.locator('#manifest-export a').click()]);
-    const manifest=JSON.parse(fs.readFileSync(await manifestFile.path(),'utf8'));
-    assert.equal(manifest.files[0].offset.x,9);
+    assert.equal(await fast.evaluate(()=>adjustmentRows.length),4);
+    assert.equal(await fast.evaluate(()=>adjustmentRows[0].offset.x),9);
     const [latest]=await Promise.all([fast.waitForEvent('download'),fast.locator('#downloads a.primary').click()]);
     assert.equal((await PDFDocument.load(fs.readFileSync(await latest.path()))).getPageCount(),2);
     await fast.close();
@@ -204,6 +201,21 @@ const server=http.createServer((req,res)=>{
     await batch.locator('#build').click();
     await batch.waitForFunction(()=>!busy&&sourceRows.length===4);
     await pageFor(1).press('Alt+ArrowRight');await settled();
+    const readPrint=async()=>{
+      const {bytes,manifest}=await batch.evaluate(async()=>{
+        const bytes=await (await fetch(document.querySelector('#downloads a.primary').href)).arrayBuffer();
+        const manifest={files:adjustmentRows,pageNumberMode:appliedPageNumberMode};
+        return {bytes:Array.from(new Uint8Array(bytes)),manifest};
+      });
+      const raw=Buffer.from(bytes);
+      const hash=require('node:crypto').createHash('sha256').update(raw).digest('hex');
+      // Rebuilding after a settings change may update PDF timestamps. Keep the raw hash for exact cache checks.
+      const pdf=await PDFDocument.load(raw,{updateMetadata:false});
+      pdf.setCreationDate(new Date(0));pdf.setModificationDate(new Date(0));
+      const content=Buffer.from(await pdf.save({useObjectStreams:false}));
+      return {hash,manifest,content};
+    };
+    const beforeDelete=await readPrint();
     await batch.locator('#direct-multi').click();
     await pageFor(1).click();
     await pageFor(2).click();
@@ -218,35 +230,53 @@ const server=http.createServer((req,res)=>{
     assert.deepEqual(await batch.evaluate(()=>draftOrder),[1,4]);
     const [batchPdf]=await Promise.all([batch.waitForEvent('download'),batch.locator('#downloads a.primary').click()]);
     assert.equal((await PDFDocument.load(fs.readFileSync(await batchPdf.path()))).getPageCount(),1);
+    const afterDelete=await readPrint();
+    assert.notDeepEqual(beforeDelete.hash,afterDelete.hash);
+    const revision=await batch.evaluate(()=>workerRequest);
     await batch.locator('#direct-undo').click();await settled();
     assert.deepEqual(await batch.evaluate(()=>draftOrder),[2,1,3,4]);
+    assert.deepEqual(await readPrint(),beforeDelete);
     await batch.locator('#direct-redo').click();await settled();
     assert.deepEqual(await batch.evaluate(()=>draftOrder),[1,4]);
+    assert.deepEqual(await readPrint(),afterDelete);
+    assert.equal(await batch.evaluate(()=>workerRequest),revision,'undo and redo reuse the exact PDF and manifest');
     await pageFor(4).click({modifiers:['Control']});
     assert.equal(await batch.locator('#direct-multi').getAttribute('aria-pressed'),'true');
     await batch.keyboard.press('Escape');
     assert.equal(await batch.locator('#direct-multi').getAttribute('aria-pressed'),'false');
+    await batch.locator('.swiss-page-number button[data-value="outside"]').click();
+    await batch.locator('#build').click();await settled();
+    const numbered=await readPrint();
+    assert.equal(numbered.manifest.pageNumberMode,'outside');
+    assert.notDeepEqual(numbered.hash,afterDelete.hash);
+    await batch.locator('#direct-undo').click();await settled();
+    const restored=await readPrint();
+    assert.deepEqual(restored.manifest,afterDelete.manifest,'first undo restores the previous page-number mode');
+    assert.deepEqual(restored.content,afterDelete.content,'first undo restores the same PDF content');
+    await batch.locator('#direct-undo').click();await settled();
+    assert.deepEqual((await readPrint()).manifest,beforeDelete.manifest,'evicted output must be rebuilt for the old page-number mode');
+    assert.ok(await batch.evaluate(()=>workerRequest)>revision+1);
     await batch.close();
 
     const large=await browser.newPage({viewport:{width:1440,height:900}});
     const largeInput=await PDFDocument.create();
-    for(let i=0;i<300;i++)largeInput.addPage([320,180]).drawRectangle({x:5+i%50,y:10,width:20,height:20});
+    for(let i=0;i<1000;i++)largeInput.addPage([320,180]).drawRectangle({x:5+i%50,y:10,width:20,height:20});
     await large.goto(url);
-    await large.locator('#files').setInputFiles({name:'300.pdf',mimeType:'application/pdf',buffer:Buffer.from(await largeInput.save())});
+    await large.locator('#files').setInputFiles({name:'1000.pdf',mimeType:'application/pdf',buffer:Buffer.from(await largeInput.save())});
     await large.locator('#build').click();
-    await large.waitForFunction(()=>!busy&&adjustmentRows.length===300);
-    const start=large.locator('.source-clip[data-source-id="1"]'),end=large.locator('.source-clip[data-source-id="300"]');
+    await large.waitForFunction(()=>!busy&&adjustmentRows.length===1000);
+    const start=large.locator('.source-clip[data-source-id="1"]'),end=large.locator('.source-clip[data-source-id="1000"]');
     await start.click();
     await large.locator('.editable-paper').last().scrollIntoViewIfNeeded();
     await end.click({modifiers:['Shift']});
-    assert.equal(await large.locator('#direct-bulk-count').textContent(),'已选 300 页');
+    assert.equal(await large.locator('#direct-bulk-count').textContent(),'已选 1000 页');
     await large.keyboard.press('Delete');
     await large.waitForFunction(()=>!editExportPending()&&!adjustmentPending()&&draftOrder.length===0);
     assert.equal(await large.locator('#downloads a.primary').count(),0);
     await large.locator('#direct-undo').click();
-    await large.waitForFunction(()=>!editExportPending()&&!adjustmentPending()&&draftOrder.length===300);
+    await large.waitForFunction(()=>!editExportPending()&&!adjustmentPending()&&draftOrder.length===1000);
     await large.close();
-    console.log('PASS: toolbar, Ctrl and Shift range, virtualized 300-page selection, one batch delete and undo, regenerated PDF');
+    console.log('PASS: toolbar, Ctrl and Shift range, virtualized 1000-page selection, one batch delete and undo, regenerated PDF');
 
     const files=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true});
     const list=()=>files.locator('#list li').evaluateAll(rows=>rows.map(row=>row.querySelector('.file-name').textContent));
@@ -284,7 +314,7 @@ const server=http.createServer((req,res)=>{
     const previewData=Buffer.from(await slides.save());
     for(let i=8;i<80;i++)slides.addPage([400,300]);
     const fullData=Buffer.from(await slides.save());
-    for(const mode of ['finish','cancel','unavailable']){
+    for(const mode of ['finish','cancel','cancelPending','unavailable']){
       const tab=await browser.newPage({acceptDownloads:true});
       const faults=[];
       tab.on('pageerror',e=>faults.push(e.message));
@@ -296,19 +326,27 @@ const server=http.createServer((req,res)=>{
         await gate.promise;
         await r.fulfill({status:200,contentType:'application/pdf',body:fullData});
       });
-      await tab.route('**/slide-preview/*',r=>r.fulfill(mode==='unavailable'?{status:404}:
-        {status:200,contentType:'application/pdf',body:previewData}));
+      const pending=mode==='cancelPending';
+      await tab.route('**/slide-preview/*',async r=>{
+        if(pending)await gate.promise;
+        return r.fulfill(mode==='unavailable'?{status:404}:
+          {status:200,contentType:'application/pdf',body:previewData});
+      });
       await tab.goto(url);
-      const seen=tab.waitForResponse(r=>r.url().includes('/slide-preview/'));
+      const seen=tab.waitForRequest(r=>r.url().includes('/slide-preview/'));
+      const warming=pending?tab.waitForEvent('worker',w=>w.url().endsWith('pdf.worker.min.mjs')):null;
       await tab.locator('#files').setInputFiles({name:'long.pptx',mimeType:'application/octet-stream',buffer:Buffer.from('test')});
-      const response=await seen;
+      const request=await seen;
       assert.match(ticket,/^[a-f0-9]{32}$/);
-      assert.equal(response.url().split('/').at(-1),ticket);
-      if(mode!=='unavailable')await tab.locator('.early-slides canvas').nth(7).waitFor();
+      assert.equal(request.url().split('/').at(-1),ticket);
+      if(!pending)await request.response();
+      if(!pending&&mode!=='unavailable')await tab.locator('.early-slides canvas').nth(7).waitFor();
       assert.equal(await tab.locator('.source-clip,#downloads a').count(),0);
-      if(mode==='cancel'){
+      if(mode==='cancel'||pending){
+        const closed=pending?(await warming).waitForEvent('close',{timeout:5000}):null;
         await tab.getByRole('button',{name:'取消 long.pptx'}).click();
         gate.resolve();
+        if(pending)await closed;
         await tab.waitForFunction(()=>inputTaskState(inputs[0])==='cancelled');
         assert.equal(await tab.locator('.early-slides,#downloads a').count(),0);
         assert.equal(await tab.locator('#empty').isVisible(),true);

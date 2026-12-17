@@ -147,9 +147,9 @@ function rebuildDirectPapers(rows){
     let record=paperRecords.get(row.outputPage);
     if(!record){
       const paper=document.createElement('figure');paper.className='editable-paper';paper.style.aspectRatio=dims.W+'/'+dims.H;paper.dataset.outputPage=String(row.outputPage);
-      paper.style.setProperty('--source-font',(800/dims.W)+'cqw');paper.setAttribute('aria-label','A4 第 '+row.outputPage+' 页');
+      paper.style.setProperty('--source-font',(800/dims.W)+'cqw');paper.setAttribute('aria-label','第 '+row.outputPage+' 页');
       const surface=document.createElement('div');surface.className='paper-surface';paper.append(surface);
-      const caption=document.createElement('figcaption');caption.textContent='A4 第 '+row.outputPage+' 页';paper.append(caption);
+      const caption=document.createElement('figcaption');caption.textContent='第 '+row.outputPage+' 页';paper.append(caption);
       record={paper,rows:[],mounted:false,nearby:false};paperRecords.set(row.outputPage,record);$('#paper-editor').append(paper);
     }
     record.rows.push(row);

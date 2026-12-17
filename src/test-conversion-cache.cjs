@@ -84,6 +84,8 @@ const file=(name,digest,value)=>({name,bytes:new Uint8Array([value]).buffer,dige
  });
  const presentations=[file('cold-first.pptx',digest,51),file('cold-second.pptx',secondDigest,52),file('cached-third.pptx',hitDigest,53)];
  cachedBehindCold.prefetchMixed(presentations);
+ const warmed=[];
+ cachedBehindCold.warmPrintSource=prepared=>warmed.push(prepared);
  const full=cachedBehindCold.prepareMixed(presentations);
  await new Promise(setImmediate);
  assert.deepEqual(sameFamilyPosts.map(r=>r.value),[51],'only the first uncached PPT starts converting');
@@ -96,7 +98,29 @@ const file=(name,digest,value)=>({name,bytes:new Uint8Array([value]).buffer,dige
  assert.match(sameFamilyPosts[0].batch,/^[a-f0-9]{32}$/);
  assert.equal(sameFamilyPosts[1].batch,sameFamilyPosts[0].batch,'files added together share the same PowerPoint batch ID');
  answer(sameFamilyPosts[1]);
- assert.deepEqual((await full).map(r=>new Uint8Array(r.bytes)[0]),[51,52,53]);
+ const finalOrder=await full;
+ assert.deepEqual(finalOrder.map(r=>new Uint8Array(r.bytes)[0]),[51,52,53]);
+ assert.deepEqual(warmed,[finalOrder[2],finalOrder[0]],'only PDFs ready during another conversion are prepared early');
+ assert.equal(warmed[0],finalOrder[2],'the worker can reuse the exact prepared file');
+ assert.equal(warmed[1],finalOrder[0]);
+
+ const separated=[];
+ const continuous=context(async(url,options)=>new Promise(resolve=>separated.push({
+   value:new Uint8Array(options.body)[0],batch:options.headers['X-Layout-Batch'],resolve})));
+ const one=file('one.pptx','one',61),two=file('two.ppt','two',62);
+ continuous.prefetchMixed([one]);
+ await new Promise(setImmediate);
+ continuous.prefetchMixed([two]);
+ const both=continuous.prepareMixed([one,two]);
+ await new Promise(setImmediate);
+ assert.deepEqual(separated.map(r=>r.value),[61]);
+ answer(separated[0]);
+ await new Promise(setImmediate);
+ assert.match(separated[0].batch,/^[a-f0-9]{32}$/);
+ assert.equal(separated[0].batch,separated[1].batch,'separate additions reuse the active PowerPoint worker');
+ assert.notEqual(separated[0].batch,sameFamilyPosts[0].batch,'separate tabs do not share a batch');
+ answer(separated[1]);
+ assert.deepEqual((await both).map(f=>f.name),['one.pptx','two.ppt']);
 
  let restarted=0;
  const controlled=context((url,{signal})=>new Promise((resolve,reject)=>{

@@ -10,10 +10,23 @@ const assert=require('assert/strict'),P=require('pdf-lib'),core=require('./layou
   const expected=core.pagePlan(18,4,rules);assert.deepEqual(r.manifest.map(({outputPage,slot,perPage})=>({outputPage,slot,perPage})),expected);
   const pdf=await P.PDFDocument.load(r.bytes);assert.equal(pdf.getPageCount(),expected.at(-1).outputPage);
  }
- assert.equal(core.MAX_SOURCE_PAGES,300);
- assert.equal(core.pagePlan(300,2).at(-1).outputPage,150);
- assert.throws(()=>core.pagePlan(301,2),/来源页数无效/);
- assert.equal(core.normalizeSegments([{fromSheet:120,perPage:4}])[0].fromSheet,120);
+ assert.equal(core.MAX_SOURCE_PAGES,1000);
+ assert.equal(core.pagePlan(1000,2).at(-1).outputPage,500);
+ assert.throws(()=>core.pagePlan(1001,2),/来源页数无效/);
+ assert.equal(core.pagePlan(1000,2,[{fromSheet:500,perPage:4}]).at(-1).perPage,4);
+ assert.throws(()=>core.normalizeSegments([{fromSheet:501,perPage:4}]),/500/);
+ const limitDoc=await P.PDFDocument.create();
+ for(let n=1;n<=1000;n++)limitDoc.addPage([320,180]);
+ const atLimit={name:'1000.pdf',bytes:await limitDoc.save()};
+ const batch=await core.arrange(P,[atLimit],8);
+ assert.equal(batch.manifest.length,1000);
+ assert.equal((await P.PDFDocument.load(batch.bytes)).getPageCount(),125);
+ const extra=await P.PDFDocument.create();extra.addPage();
+ await assert.rejects(core.arrange(P,[atLimit,{name:'one.pdf',bytes:await extra.save()}],8),/累计超过1000页/);
+ limitDoc.addPage([320,180]);
+ const over=await core.arrange(P,[{name:'1001.pdf',bytes:await limitDoc.save()}],8);
+ assert.equal(over.manifest.length,0);
+ assert.match(over.rejected[0].reason,/单文件超过1000页/);
  const longDoc=await P.PDFDocument.create();
  for(let n=1;n<=132;n++)longDoc.addPage([595,842]).drawText('LONG DOCUMENT '+n,{x:35,y:780,size:14});
  const longInput=[{name:'132-page.pdf',bytes:await longDoc.save()}];

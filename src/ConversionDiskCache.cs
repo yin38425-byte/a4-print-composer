@@ -12,33 +12,72 @@ internal sealed class ConversionDiskCache {
     const int MaxFiles=24;
     static readonly TimeSpan Lifetime=TimeSpan.FromDays(7);
     readonly object gate=new object();
-    readonly string directory, converterDigest;
+    readonly string directory, converterDigest, presentationDigest;
 
-    public ConversionDiskCache(string directory,string converter) {
+    public ConversionDiskCache(string directory,string root,string singleSource,string singleBinary,
+                               string batchSource,string batchBinary) {
         this.directory=directory;
-        try {converterDigest=Hash(File.ReadAllBytes(converter));Trim(false);}
-        catch(IOException) {}catch(UnauthorizedAccessException) {}
+        try {
+            Trim(false);
+            if(Hash(File.ReadAllBytes(Path.Combine(root,"OfficeConvert.exe")))!=singleBinary)return;
+            converterDigest=singleSource;
+            // PowerPoint may use either route. Never share cache entries across
+            // different batch implementations or a mixed installation.
+            var batch=Path.Combine(root,"OfficeBatch.exe");
+            if(File.Exists(batch)&&Hash(File.ReadAllBytes(batch))==batchBinary)
+                presentationDigest=singleSource+":"+batchSource;
+        } catch(IOException) {}catch(UnauthorizedAccessException) {}
     }
 
     public static string Hash(byte[] bytes) {
         using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
     }
 
+    static string ServerCommand(string engine) {
+        var clsid=Registry.GetValue(@"HKEY_CLASSES_ROOT\"+engine+@"\CLSID","",null) as string;
+        Guid id;
+        if(!Guid.TryParse(clsid,out id))return null;
+        var path=@"CLSID\"+clsid+@"\LocalServer32";
+        var command=Registry.GetValue(@"HKEY_CLASSES_ROOT\"+path,"",null) as string;
+        if(!String.IsNullOrWhiteSpace(command)||!Environment.Is64BitOperatingSystem)return command;
+        // A 64-bit helper may activate 32-bit WPS. Only use the other view if
+        // the same application ID is registered there; never launch a command.
+        var view=Environment.Is64BitProcess?RegistryView.Registry32:RegistryView.Registry64;
+        using(var root=RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot,view))
+        using(var prog=root.OpenSubKey(engine+@"\CLSID")){
+            Guid other;
+            if(prog==null||!Guid.TryParse(prog.GetValue("") as string,out other)||id!=other)return null;
+            using(var server=root.OpenSubKey(path))
+                return server==null?null:server.GetValue("") as string;
+        }
+    }
+
+    static string ComponentIdentity(string engine,FileInfo exe){
+        // WPS may register wps.exe as a common launcher for Slides and Sheets.
+        string component=engine=="KWPP.Application"?"wpp.exe":engine=="KET.Application"?"et.exe":null;
+        if(component==null||!String.Equals(exe.Name,"wps.exe",StringComparison.OrdinalIgnoreCase))return "";
+        var app=new FileInfo(Path.Combine(exe.DirectoryName,component));
+        if(!app.Exists)return null;
+        return "\n"+app.Name+"\n"+FileVersionInfo.GetVersionInfo(app.FullName).FileVersion+
+            "\n"+app.Length.ToString()+"\n"+app.LastWriteTimeUtc.Ticks.ToString();
+    }
+
     // Fall back to a fresh export when the local engine cannot be identified.
     public string Key(string engine,string extension,string digest) {
-        if(converterDigest==null)return null;
+        string build=engine=="PowerPoint.Application"?presentationDigest:converterDigest;
+        if(build==null)return null;
         try {
-            var clsid=Registry.GetValue(@"HKEY_CLASSES_ROOT\"+engine+@"\CLSID","",null) as string;
-            if(String.IsNullOrEmpty(clsid))return null;
-            var command=Registry.GetValue(@"HKEY_CLASSES_ROOT\CLSID\"+clsid+@"\LocalServer32","",null) as string;
+            var command=ServerCommand(engine);
             if(String.IsNullOrEmpty(command))return null;
             var match=Regex.Match(command.Trim(),@"^(?:""([^""]+)""|(.+?\.exe)(?=\s|$))",RegexOptions.IgnoreCase);
             if(!match.Success)return null;
             var exe=new FileInfo(Environment.ExpandEnvironmentVariables(match.Groups[1].Success?match.Groups[1].Value:match.Groups[2].Value));
             if(!exe.Exists)return null;
-            var version=FileVersionInfo.GetVersionInfo(exe.FullName).FileVersion;
+            var component=ComponentIdentity(engine,exe);
+            if(component==null)return null;
+            var version=FileVersionInfo.GetVersionInfo(exe.FullName).FileVersion+component;
             var printer=extension=="ppt"||extension=="pptx"?"":new System.Drawing.Printing.PrinterSettings().PrinterName;
-            return Hash(Encoding.UTF8.GetBytes(String.Join("\n",new[]{"v1",converterDigest,engine,exe.FullName,version,exe.Length.ToString(),exe.LastWriteTimeUtc.Ticks.ToString(),printer,extension,digest})));
+            return Hash(Encoding.UTF8.GetBytes(String.Join("\n",new[]{"v2",build,engine,exe.FullName,version,exe.Length.ToString(),exe.LastWriteTimeUtc.Ticks.ToString(),printer,extension,digest})));
         } catch(Exception) {return null;}
     }
 

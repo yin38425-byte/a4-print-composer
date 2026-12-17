@@ -72,10 +72,11 @@ const removes=(root)=>{if(!fs.existsSync(root))return;for(const e of fs.readdirS
     if(request.method()==='GET'&&request.url().includes('/draft/blob/'))restoredBlobs.push(request.url().split('/').pop());
    });
    await page.goto(url);
-   const restore=page.getByRole('button',{name:'恢复草稿',exact:true});
-   await restore.waitFor();
+   await page.waitForFunction(()=>draftEnabled&&draftOffer);
+   A.equal(await page.locator('.draft-line').isVisible(),false);
    A.equal(await page.evaluate(()=>inputs.length),0);
-   await restore.click();
+   // Verify the retained storage logic separately from the empty startup screen.
+   await page.evaluate(()=>restoreLocalDraft());
    await page.waitForFunction(()=>!busy&&!draftOffer&&inputs.length===2&&adjustmentRows.length===7,null,{timeout:45000});
    A.equal(await page.locator('#list li').filter({hasText:'synthetic-video.pptx'}).locator('.file-task-state').textContent(),'已就绪');
    const officeSource=await page.evaluate(()=>{
@@ -110,7 +111,8 @@ const removes=(root)=>{if(!fs.existsSync(root))return;for(const e of fs.readdirS
   });
   await run(async(page,url)=>{
    await page.goto(url);
-   await page.getByRole('button',{name:'恢复草稿',exact:true}).click();
+   await page.waitForFunction(()=>draftEnabled&&draftOffer);
+   await page.evaluate(()=>restoreLocalDraft());
    await page.waitForFunction(()=>!busy&&!draftOffer&&sourceRows.length===8);
    A.equal(await page.evaluate(()=>draftOrder.length),0);
    await page.evaluate(async()=>{
@@ -126,12 +128,13 @@ const removes=(root)=>{if(!fs.existsSync(root))return;for(const e of fs.readdirS
   });
   await run(async(page,url)=>{
    await page.goto(url);
-   await page.getByRole('button',{name:'删除草稿',exact:true}).click();
+   await page.waitForFunction(()=>draftEnabled&&draftOffer);
+   await page.evaluate(()=>draftDelete.onclick());
    await page.waitForFunction(()=>!draftOffer&&draftRevision==='none');
    A.equal(fs.existsSync(p.join(draft,'draft.json')),false);
    A.deepEqual(fs.readdirSync(draft),[]);
   });
   A.deepEqual(errors,[]);
-  console.log('PASS: restored edited PDF and PPT across launcher restarts, protected newer revision, and removed the draft on request.');
+  console.log('PASS: restored edited PDF and PPT across launcher restarts, protected newer revision, and verified the internal draft deletion handler.');
  }finally{await browser.close();removes(cache);removes(draft);fs.rmdirSync(temp);}
 })().catch(e=>{console.error(e.message.replace(/\/[a-f0-9]{32}\//g,'/<session>/'));process.exitCode=1;});
