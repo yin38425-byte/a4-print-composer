@@ -7,7 +7,7 @@ using System.Diagnostics;
 
 // Runs in a dedicated STA worker. Only task-owned temporary inputs are opened.
 public static partial class OfficeConvert {
-    const int MaxPages=1000;
+    const int MaxPages=5000;
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint processId);
     [STAThread]
     public static int Main(string[] args) {

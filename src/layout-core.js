@@ -1,6 +1,6 @@
 /* PROTOTYPE: Can a fixed, local workflow handle mixed files without per-order support? */
 (function(root){
-  const MAX_SOURCE_PAGES=1000,MAX_OUTPUT_SHEETS=Math.ceil(MAX_SOURCE_PAGES/2);
+  const MAX_SOURCE_PAGES=5000,MAX_OUTPUT_SHEETS=Math.ceil(MAX_SOURCE_PAGES/2);
   // The dedicated print worker can process one request without yielding to UI timers.
   // Keep pdf-lib's cooperative defaults when arranging on the main thread.
   const inPrintWorker=typeof WorkerGlobalScope!=='undefined'&&root instanceof WorkerGlobalScope;
