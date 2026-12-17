@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>文档拼版 v0.2.59</title>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>文档拼版 v0.2.60</title>
 <style>
 :root{--ink:#20312d;--muted:#51625a;--green:#205c47;--line:#dce3dd;--soft:#eaf1ed}*{box-sizing:border-box}body{margin:0;background:#f3f5f4;color:var(--ink);font:14px/1.65 "Microsoft YaHei","PingFang SC",system-ui,sans-serif}button,input,select{font:inherit}button,select{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.45}button:focus-visible,a:focus-visible,summary:focus-visible,select:focus-visible{outline:3px solid var(--green);outline-offset:4px}::selection{background:#cce2d4;color:var(--ink)}input{caret-color:var(--green)}*{scrollbar-width:thin;scrollbar-color:#a8bbb0 transparent}a{color:var(--green);text-underline-offset:4px}svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}[hidden]{display:none!important}
 .topbar{height:72px;background:#fff;border-bottom:1px solid var(--line);padding:0 40px;display:flex;align-items:center;justify-content:space-between;gap:20px}.brand{display:flex;align-items:center;gap:12px;font-size:18px;font-weight:700}.brand-mark{background:var(--green);color:#fff;width:34px;height:36px;display:grid;place-items:center;border-radius:6px}.version{font-size:12px;font-weight:400;color:var(--muted);border-left:1px solid var(--line);padding-left:12px}.privacy{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px}.privacy svg{width:16px;height:16px}main{max-width:1440px;margin:auto;padding:32px 40px 24px}.intro{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin-bottom:25px}h1{font-size:28px;line-height:1.35;letter-spacing:-.025em;margin:0 0 9px;font-weight:700}p{margin:0;color:var(--muted)}.intro a{font-size:13px;white-space:nowrap}.workspace{display:grid;grid-template-columns:348px minmax(0,1fr);border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff}.controls{padding:26px;border-right:1px solid var(--line)}h2{font-size:16px;line-height:1.5;margin:0;font-weight:700}.section-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;gap:8px}.count{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
@@ -413,6 +413,43 @@ main{max-width:none;margin:0;padding:0}
     // copying their fonts and images into a second document.
     for(const entry of pages)pageArtwork(PDFLib,entry.page);
   }
+  // Flatten visible text highlights only. Never copy annotation dictionaries,
+  // which can link to comments, authors and other original pages.
+  function addHighlights(lib,original,node){
+    const ctx=node.context,key=lib.PDFName.of,annotations=original.Annots();
+    if(!annotations)return;
+    const commands=[],states=new Map();
+    const numbers=value=>value instanceof lib.PDFArray?value.asArray().map(ref=>ctx.lookup(ref)?.asNumber?.()):[];
+    const fmt=n=>lib.PDFNumber.of(n).toString();
+    for(let i=0;i<annotations.size();i++){
+      const a=annotations.lookup(i);
+      if(!(a instanceof lib.PDFDict)||a.lookup(key('Subtype'))!==key('Highlight'))continue;
+      if((a.lookup(key('F'))?.asNumber?.()||0)&35)continue;
+      const pts=numbers(a.lookup(key('QuadPoints'))),color=numbers(a.lookup(key('C')));
+      const alpha=a.lookup(key('CA'))?.asNumber?.()??1;
+      if(!(alpha>0&&alpha<=1)||!pts.length||pts.length%8||!pts.every(n=>Number.isFinite(n)&&Math.abs(n)<1e7))continue;
+      const rgb=color.length===3&&color.every(n=>n>=0&&n<=1)?color:[1,1,0];
+      if(!states.size){
+        const res=node.Resources().clone(ctx),gs=res.lookup(key('ExtGState'));
+        res.set(key('ExtGState'),gs instanceof lib.PDFDict?gs.clone(ctx):ctx.obj({}));
+        node.set(key('Resources'),res);
+        const streams=node.Contents();
+        if(streams instanceof lib.PDFArray)node.set(key('Contents'),streams.clone(ctx));
+        drawingBytes.delete(node);
+      }
+      if(!states.has(alpha))states.set(alpha,node.newExtGState('Highlight',ctx.obj({Type:'ExtGState',BM:'Multiply',ca:alpha})));
+      commands.push('q '+states.get(alpha)+' gs '+rgb.map(fmt).join(' ')+' rg');
+      for(let j=0;j<pts.length;j+=8){
+        const [x,y,u,v,w,z,s,t]=pts.slice(j,j+8);
+        const reverse=(u-x)*(s-w)+(v-y)*(t-z)>0;
+        const order=reverse?[0,2,6,4]:[0,2,4,6];
+        commands.push(order.map((k,i)=>fmt(pts[j+k])+' '+fmt(pts[j+k+1])+(i?' l':' m')).join(' ')+' h');
+      }
+      commands.push('f Q');
+    }
+    if(commands.length)node.wrapContentStreams(ctx.register(ctx.flateStream('q\n')),ctx.register(ctx.flateStream('\nQ\n'+commands.join('\n')+'\n')));
+  }
+
   function pageArtwork(PDFLib,page){
     const cached=artworkCache.get(page);
     if(cached)return cached;
@@ -427,6 +464,7 @@ main{max-width:none;margin:0;padding:0}
     ]),ctx,false);
     const decoded=cacheOriginalDrawing(PDFLib,node);
     node.set(PDFName.of('Resources'),removeUnusedXObjects(PDFLib,ctx,resources,contents,decoded));
+    addHighlights(PDFLib,original,node);
     artworkCache.set(page,node);
     return node;
   }

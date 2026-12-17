@@ -148,6 +148,43 @@
     // copying their fonts and images into a second document.
     for(const entry of pages)pageArtwork(PDFLib,entry.page);
   }
+  // Flatten visible text highlights only. Never copy annotation dictionaries,
+  // which can link to comments, authors and other original pages.
+  function addHighlights(lib,original,node){
+    const ctx=node.context,key=lib.PDFName.of,annotations=original.Annots();
+    if(!annotations)return;
+    const commands=[],states=new Map();
+    const numbers=value=>value instanceof lib.PDFArray?value.asArray().map(ref=>ctx.lookup(ref)?.asNumber?.()):[];
+    const fmt=n=>lib.PDFNumber.of(n).toString();
+    for(let i=0;i<annotations.size();i++){
+      const a=annotations.lookup(i);
+      if(!(a instanceof lib.PDFDict)||a.lookup(key('Subtype'))!==key('Highlight'))continue;
+      if((a.lookup(key('F'))?.asNumber?.()||0)&35)continue;
+      const pts=numbers(a.lookup(key('QuadPoints'))),color=numbers(a.lookup(key('C')));
+      const alpha=a.lookup(key('CA'))?.asNumber?.()??1;
+      if(!(alpha>0&&alpha<=1)||!pts.length||pts.length%8||!pts.every(n=>Number.isFinite(n)&&Math.abs(n)<1e7))continue;
+      const rgb=color.length===3&&color.every(n=>n>=0&&n<=1)?color:[1,1,0];
+      if(!states.size){
+        const res=node.Resources().clone(ctx),gs=res.lookup(key('ExtGState'));
+        res.set(key('ExtGState'),gs instanceof lib.PDFDict?gs.clone(ctx):ctx.obj({}));
+        node.set(key('Resources'),res);
+        const streams=node.Contents();
+        if(streams instanceof lib.PDFArray)node.set(key('Contents'),streams.clone(ctx));
+        drawingBytes.delete(node);
+      }
+      if(!states.has(alpha))states.set(alpha,node.newExtGState('Highlight',ctx.obj({Type:'ExtGState',BM:'Multiply',ca:alpha})));
+      commands.push('q '+states.get(alpha)+' gs '+rgb.map(fmt).join(' ')+' rg');
+      for(let j=0;j<pts.length;j+=8){
+        const [x,y,u,v,w,z,s,t]=pts.slice(j,j+8);
+        const reverse=(u-x)*(s-w)+(v-y)*(t-z)>0;
+        const order=reverse?[0,2,6,4]:[0,2,4,6];
+        commands.push(order.map((k,i)=>fmt(pts[j+k])+' '+fmt(pts[j+k+1])+(i?' l':' m')).join(' ')+' h');
+      }
+      commands.push('f Q');
+    }
+    if(commands.length)node.wrapContentStreams(ctx.register(ctx.flateStream('q\n')),ctx.register(ctx.flateStream('\nQ\n'+commands.join('\n')+'\n')));
+  }
+
   function pageArtwork(PDFLib,page){
     const cached=artworkCache.get(page);
     if(cached)return cached;
@@ -162,6 +199,7 @@
     ]),ctx,false);
     const decoded=cacheOriginalDrawing(PDFLib,node);
     node.set(PDFName.of('Resources'),removeUnusedXObjects(PDFLib,ctx,resources,contents,decoded));
+    addHighlights(PDFLib,original,node);
     artworkCache.set(page,node);
     return node;
   }
