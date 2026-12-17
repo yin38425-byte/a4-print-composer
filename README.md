@@ -6,7 +6,7 @@ Windows 本地文档拼版工具。把 Word、Excel、PowerPoint、PDF 和图片
 
 当前会话在内存中最多保留两份成功生成的打印稿，PDF 合计不超过 16 MB。来源和排版状态均一致时，撤销或重做可以直接恢复下载。未命中时重新排版。
 
-[下载已发布的 v0.2.30 Windows 完整程序](https://github.com/yin38425-byte/a4-print-composer/releases/download/v0.2.30/wenjian-pinban-v0.2.30-win.zip)
+[下载已发布的 v0.2.59 Windows 完整程序](https://github.com/yin38425-byte/a4-print-composer/releases/download/v0.2.59/wenjian-pinban-v0.2.59-win.zip)
 
 单份文档和每批累计最多导入 1000 页，按原文件页数计算。单个文件的容量上限仍是 100 MB（按 1024 × 1024 字节计），与页数限制不同。上传框下方会保留导入错误，直到关闭或重新导入成功；转换办公文件时显示类型和进度。添加失败时保留原有文件和打印稿。
 
